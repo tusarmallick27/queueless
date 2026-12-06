@@ -1,0 +1,6 @@
+{
+  "name": "QUEUELESS",
+  "description": "Intelligent Real-Time Queue Management & Predictive Analytics Platform — Skip the line. Not your time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

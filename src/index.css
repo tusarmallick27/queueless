@@ -1,0 +1,72 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --ql-bg-primary: #F5F7FA;
+    --ql-bg-secondary: #EDF1F7;
+    --ql-sidebar: #101B2A;
+    --ql-card: #FFFFFF;
+    --ql-border: #DCE4EE;
+    --ql-text-primary: #0F172A;
+    --ql-text-secondary: #475569;
+    --ql-accent-blue: #007BFF;
+    --ql-accent-cyan: #00C9E8;
+    --ql-accent-teal: #17A2A8;
+    --ql-accent-mint: #36D6B0;
+  }
+
+  .dark {
+    --ql-bg-primary: #0B1220;
+    --ql-bg-secondary: #111C2D;
+    --ql-sidebar: #101B2A;
+    --ql-card: #192638;
+    --ql-border: #26394D;
+    --ql-text-primary: #F4F8FC;
+    --ql-text-secondary: #9BAEC2;
+  }
+
+  html {
+    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, h5, h6, .font-display {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer utilities {
+  .ql-surface {
+    background-color: var(--ql-card);
+    border: 1px solid var(--ql-border);
+  }
+
+  .ql-glow-cyan {
+    box-shadow: 0 0 36px -10px rgba(0, 201, 232, 0.24);
+  }
+
+  .ql-glow-teal {
+    box-shadow: 0 0 36px -10px rgba(23, 162, 168, 0.22);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
