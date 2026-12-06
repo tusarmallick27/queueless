@@ -2,8 +2,9 @@
 
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&height=230&color=0:020617,30:172554,65:1D4ED8,100:6366F1&text=QUEUELESS&fontSize= sixty&fontColor=FFFFFF&fontAlignY=38&desc=WAIT%20LESS.%20LIVE%20MORE.&descSize=18&descAlignY=58&animation=fadeIn" width="100%" alt="QUEUELESS Banner"/>
+<img src="https://capsule-render.vercel.app/api?type=waving&height=230&color=0:020617,30:172554,65:1D4ED8,100:6366F1&text=QUEUELESS&fontSize=65&fontColor=FFFFFF&fontAlign=50&fontAlignY=40&desc=WAIT%20LESS.%20LIVE%20MORE.&descSize=18&descAlign=50&descAlignY=60&animation=fadeIn" width="100%" alt="QUEUELESS - Wait Less, Live More"/>
 
+</div>
 ### Intelligent Real-Time Queue Management & Predictive Analytics
 
 **Transforming traditional waiting lines into intelligent digital experiences.**
