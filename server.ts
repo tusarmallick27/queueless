@@ -50,8 +50,8 @@ async function startServer() {
     res.json({ status: 'ok', service: 'queueless-api', timestamp: new Date().toISOString() });
   });
 
-  // Expose public browser-safe Supabase URL & Publishable Key from AI Studio runtime secrets
-  app.get('/api/config/supabase', (_req, res) => {
+  // Expose public browser-safe Supabase URL, Publishable Key, and canonical deployed App URL
+  app.get('/api/config/supabase', (req, res) => {
     const url = (
       process.env.SUPABASE_URL ||
       process.env.VITE_SUPABASE_URL ||
@@ -71,10 +71,42 @@ async function startServer() {
       ''
     ).trim();
 
+    const isLocalHost = (candidate: string) =>
+      /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(candidate);
+
+    const normalizeOrigin = (raw?: string) => {
+      if (!raw) return '';
+      const trimmed = raw.trim().replace(/\/+$/, '');
+      if (!trimmed || trimmed === 'MY_APP_URL') return '';
+      try {
+        const parsed = new URL(trimmed);
+        return parsed.origin;
+      } catch {
+        return '';
+      }
+    };
+
+    const envAppUrl = normalizeOrigin(process.env.APP_URL || process.env.VITE_APP_URL);
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    const reqOrigin = forwardedHost ? normalizeOrigin(`${forwardedProto}://${forwardedHost}`) : '';
+
+    let appUrl = '';
+    if (envAppUrl && !isLocalHost(envAppUrl)) {
+      appUrl = envAppUrl;
+    } else if (reqOrigin && !isLocalHost(reqOrigin)) {
+      appUrl = reqOrigin;
+    }
+
     res.json({
       configured: Boolean(url && publishableKey),
       url,
       publishableKey,
+      appUrl,
     });
   });
 

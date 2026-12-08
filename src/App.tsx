@@ -10,7 +10,15 @@ import { OrgAdminDashboard } from './pages/OrgAdminDashboard';
 import { StaffDashboard } from './pages/StaffDashboard';
 
 function QueuelessRouter() {
-  const { user, authReady, passwordRecovery, signInDemo } = useAuth();
+  const {
+    user,
+    authReady,
+    passwordRecovery,
+    authCallbackError,
+    authCallbackMode,
+    verifiedRedirectToDashboard,
+    signInDemo,
+  } = useAuth();
   const [screen, setScreen] = useState<'landing' | 'auth' | 'dashboard'>('landing');
   const [authMode, setAuthMode] = useState<AuthViewMode>('signin');
 
@@ -18,8 +26,17 @@ function QueuelessRouter() {
     if (passwordRecovery) {
       setAuthMode('reset');
       setScreen('auth');
+      return;
     }
-  }, [passwordRecovery]);
+    if (authCallbackError || authCallbackMode) {
+      setAuthMode(authCallbackMode || 'verify');
+      setScreen('auth');
+      return;
+    }
+    if (verifiedRedirectToDashboard && user) {
+      setScreen('dashboard');
+    }
+  }, [passwordRecovery, authCallbackError, authCallbackMode, verifiedRedirectToDashboard, user]);
 
   if (!authReady) {
     return (

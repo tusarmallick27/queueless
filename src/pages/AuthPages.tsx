@@ -26,6 +26,9 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
   const {
     supabaseConfigured,
     passwordRecovery,
+    authCallbackError,
+    authCallbackNotice,
+    clearAuthCallbackState,
     signInWithGoogle,
     signInDemo,
     signInWithEmail,
@@ -36,15 +39,34 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
   } = useAuth();
 
   const [mode, setMode] = useState<AuthViewMode>(initialMode);
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(() => {
+    try {
+      return sessionStorage.getItem('queueless_pending_email') || '';
+    } catch {
+      return '';
+    }
+  });
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [role, setRole] = useState<UserRole>('customer');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(authCallbackError);
+  const [notice, setNotice] = useState<string | null>(authCallbackNotice);
+
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
+
+  useEffect(() => {
+    if (authCallbackError) {
+      setError(authCallbackError);
+    }
+    if (authCallbackNotice) {
+      setNotice(authCallbackNotice);
+    }
+  }, [authCallbackError, authCallbackNotice]);
 
   useEffect(() => {
     if (passwordRecovery) {
@@ -55,6 +77,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
 
   const handleGoogleSignIn = async () => {
     setError(null);
+    clearAuthCallbackState();
     setBusy(true);
     try {
       await signInWithGoogle();
@@ -73,6 +96,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
     e.preventDefault();
     setError(null);
     setNotice(null);
+    clearAuthCallbackState();
     setBusy(true);
     try {
       const profile = await signInWithEmail(email, password);
@@ -80,6 +104,11 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Invalid credentials.';
       if (msg.toLowerCase().includes('email not confirmed')) {
+        try {
+          sessionStorage.setItem('queueless_pending_email', email.trim().toLowerCase());
+        } catch {
+          // Ignore storage errors
+        }
         setMode('verify');
         setNotice('Please confirm your email address using the link sent to your inbox, or resend it below.');
       } else {
@@ -94,6 +123,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
     e.preventDefault();
     setError(null);
     setNotice(null);
+    clearAuthCallbackState();
     setBusy(true);
     try {
       const res = await signUpWithEmail({ email, password, displayName, role });
@@ -115,6 +145,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
   const handleResendVerification = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    clearAuthCallbackState();
     setBusy(true);
     try {
       await resendVerificationEmail(email);
@@ -259,6 +290,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
                     onClick={() => {
                       setError(null);
                       setNotice(null);
+                      clearAuthCallbackState();
                       setMode('forgot');
                     }}
                     className="text-xs text-[#00C9E8] hover:underline"
@@ -295,6 +327,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
                   onClick={() => {
                     setError(null);
                     setNotice(null);
+                    clearAuthCallbackState();
                     setMode('signup');
                   }}
                   className="text-[#00C9E8] font-medium hover:underline"
@@ -377,6 +410,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
                   onClick={() => {
                     setError(null);
                     setNotice(null);
+                    clearAuthCallbackState();
                     setMode('signin');
                   }}
                   className="text-[#00C9E8] font-medium hover:underline"
@@ -415,6 +449,8 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
                 type="button"
                 onClick={() => {
                   setError(null);
+                  setNotice(null);
+                  clearAuthCallbackState();
                   setMode('signin');
                 }}
                 className="w-full text-xs text-[#9BAEC2] hover:text-[#F4F8FC]"
@@ -449,6 +485,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
                 onClick={() => {
                   setError(null);
                   setNotice(null);
+                  clearAuthCallbackState();
                   setMode('signin');
                 }}
                 className="w-full text-xs text-[#9BAEC2] hover:text-[#F4F8FC]"
