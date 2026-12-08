@@ -1,0 +1,13 @@
+<svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="qlGrad" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00C9E8" />
+      <stop offset="55%" stop-color="#17A2A8" />
+      <stop offset="100%" stop-color="#36D6B0" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="36" height="36" rx="10" fill="#101B2A" stroke="url(#qlGrad)" stroke-width="2.2" />
+  <circle cx="19" cy="19" r="9.5" stroke="url(#qlGrad)" stroke-width="3.2" />
+  <path d="M23.5 23.5L30.5 30.5" stroke="#36D6B0" stroke-width="3.4" stroke-linecap="round" />
+  <circle cx="19" cy="19" r="3" fill="#00C9E8" />
+</svg>
