@@ -6,62 +6,6 @@ import {
 } from '../supabase/supabaseService';
 import { BLUEPRINT_LIMITS, UserProfile, UserRole, clampText } from '../types/queueless';
 
-export type DemoAccountKey = 'customer' | 'org_admin' | 'staff' | 'platform_admin';
-
-export const DEMO_ACCOUNTS: Record<DemoAccountKey, UserProfile> = {
-  customer: {
-    uid: 'demo_customer',
-    displayName: 'Alex Rivera',
-    email: 'alex.rivera@demo.queueless.app',
-    phone: '+1 (415) 555-0142',
-    emailVerified: true,
-    role: 'customer',
-    authMode: 'demo',
-    createdAt: new Date(Date.now() - 86400000 * 30).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  org_admin: {
-    uid: 'demo_org_admin',
-    displayName: 'Dr. Catherine Mercer',
-    email: 'admin@meridianhealth.demo',
-    phone: '+1 (415) 555-0199',
-    emailVerified: true,
-    role: 'org_admin',
-    orgId: 'org_meridian_health',
-    branchId: 'br_meridian_main',
-    authMode: 'demo',
-    createdAt: new Date(Date.now() - 86400000 * 90).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  staff: {
-    uid: 'demo_staff',
-    displayName: 'Dr. Elena Rostova',
-    email: 'elena.rostova@meridianhealth.demo',
-    phone: '+1 (415) 555-0164',
-    emailVerified: true,
-    role: 'staff',
-    orgId: 'org_meridian_health',
-    branchId: 'br_meridian_main',
-    assignedCounterId: 'cnt_med_1',
-    assignedServiceId: 'svc_outpatient_triage',
-    authMode: 'demo',
-    createdAt: new Date(Date.now() - 86400000 * 60).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  platform_admin: {
-    uid: 'demo_platform_admin',
-    displayName: 'Platform Operations Lead',
-    email: 'ops@queueless.demo',
-    emailVerified: true,
-    role: 'platform_admin',
-    orgId: 'org_meridian_health',
-    branchId: 'br_meridian_main',
-    authMode: 'demo',
-    createdAt: new Date(Date.now() - 86400000 * 120).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-};
-
 export type CallbackAuthMode = 'signin' | 'verify' | 'forgot' | 'reset';
 
 interface ParsedCallbackUrl {
@@ -126,15 +70,36 @@ function formatSupabaseAuthError(
   return 'Authentication callback failed. Please try signing in or request a new verification email.';
 }
 
+function normalizeAuthException(err: unknown, fallback: string): Error {
+  const msg = err instanceof Error ? err.message : fallback;
+  const lower = msg.toLowerCase();
+  if (lower.includes('invalid login credentials')) {
+    return new Error('Incorrect email or password. Please check your credentials or use Forgot Password.');
+  }
+  if (lower.includes('user already registered') || lower.includes('already exists')) {
+    return new Error('An account with this email already exists. Sign in or reset your password.');
+  }
+  if (lower.includes('failed to fetch') || lower.includes('networkerror')) {
+    return new Error('Network error reaching Supabase Auth. Please check your connection and try again.');
+  }
+  if (lower.includes('rate limit') || lower.includes('too many requests')) {
+    return new Error('Too many authentication attempts. Please wait a moment and try again.');
+  }
+  return new Error(msg);
+}
+
 function clearAuthParamsFromBrowserUrl() {
   if (typeof window === 'undefined') return;
-  window.history.replaceState({}, document.title, '/');
+  const cleanPath = window.location.pathname === '/auth/callback' ? '/' : window.location.pathname;
+  window.history.replaceState({}, document.title, cleanPath || '/');
 }
 
 interface AuthContextValue {
   user: UserProfile | null;
   authReady: boolean;
   supabaseConfigured: boolean;
+  supabaseUrl: string;
+  googleEnabled: boolean;
   authRedirectUrl: string;
   passwordRecovery: boolean;
   authCallbackError: string | null;
@@ -143,8 +108,8 @@ interface AuthContextValue {
   verifiedRedirectToDashboard: boolean;
   clearAuthCallbackState: () => void;
   clearPasswordRecovery: () => void;
+  refreshUserProfile: () => Promise<void>;
   signInWithGoogle: () => Promise<void>;
-  signInDemo: (account: DemoAccountKey) => UserProfile;
   signInWithEmail: (email: string, password: string) => Promise<UserProfile>;
   signUpWithEmail: (params: {
     email: string;
@@ -155,6 +120,7 @@ interface AuthContextValue {
   resendVerificationEmail: (email: string) => Promise<void>;
   sendPasswordReset: (email: string) => Promise<void>;
   completePasswordReset: (newPassword: string) => Promise<void>;
+  changePassword: (newPassword: string) => Promise<void>;
   updateUserProfile: (updates: { displayName: string; phone?: string }) => Promise<void>;
   signOut: () => Promise<void>;
 }
@@ -165,6 +131,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [supabaseConfigured, setSupabaseConfigured] = useState(false);
+  const [supabaseUrl, setSupabaseUrl] = useState('');
+  const [googleEnabled, setGoogleEnabled] = useState(false);
   const [authRedirectUrl, setAuthRedirectUrl] = useState('');
   const [passwordRecovery, setPasswordRecovery] = useState(false);
   const [authCallbackError, setAuthCallbackError] = useState<string | null>(null);
@@ -176,7 +144,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     let unsubscribeAuth: (() => void) | null = null;
 
-    // Capture URL callback parameters before Supabase client mutates or consumes URL state
     const callbackInfo = parseCallbackParams();
     const isAuthCallback = Boolean(
       callbackInfo.error ||
@@ -193,6 +160,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       const status = getSupabaseConfigStatus();
       setSupabaseConfigured(status.configured);
+      setSupabaseUrl(status.url);
+      setGoogleEnabled(status.googleEnabled);
       setAuthRedirectUrl(getAuthRedirectUrl());
 
       if (!supabase) {
@@ -211,7 +180,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Handle expired/invalid verification or OAuth callback errors cleanly
       if (callbackInfo.error || callbackInfo.errorCode) {
         setAuthCallbackError(
           formatSupabaseAuthError(
@@ -223,7 +191,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAuthCallbackMode(callbackInfo.type === 'recovery' ? 'forgot' : 'verify');
         clearAuthParamsFromBrowserUrl();
       } else if (callbackInfo.code) {
-        // Support PKCE ?code= exchange if a PKCE link is opened
         const { data: existingData } = await supabase.auth.getSession();
         if (!existingData.session) {
           const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(
@@ -252,8 +219,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 setPasswordRecovery(true);
                 setAuthCallbackMode('reset');
               } else {
+                const isEmailVerification =
+                  callbackInfo.type === 'signup' || callbackInfo.type === 'email';
                 setAuthCallbackNotice(
-                  'Email verified successfully. Your QUEUELESS session is now active.'
+                  isEmailVerification
+                    ? 'Email verified successfully. Your QUEUELESS session is now active.'
+                    : 'Signed in successfully. Your QUEUELESS session is now active.'
                 );
                 setVerifiedRedirectToDashboard(true);
               }
@@ -297,7 +268,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             console.error('Failed loading Supabase profile on auth change:', err);
           }
         } else if (event === 'SIGNED_OUT') {
-          setUser((prev) => (prev?.authMode === 'supabase' ? null : prev));
+          setUser(null);
         }
       });
 
@@ -329,8 +300,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return redirectOrigin;
   };
 
+  const refreshUserProfile = async () => {
+    const supabase = await getSupabaseClient();
+    if (!supabase) return;
+    const {
+      data: { user: sbUser },
+    } = await supabase.auth.getUser();
+    if (sbUser) {
+      const profile = await fetchSupabaseUserProfile(supabase, sbUser);
+      setUser(profile);
+    }
+  };
+
   const signInWithGoogle = async (): Promise<void> => {
     const supabase = await requireSupabase();
+    if (!googleEnabled) {
+      throw new Error(
+        'Google OAuth is currently disabled in Supabase Dashboard (Authentication -> Providers -> Google). Enable Google Provider and add your Client ID/Secret to use Google Sign-In.'
+      );
+    }
     const redirectTo = resolveEmailRedirectTarget();
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
@@ -339,19 +327,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       },
     });
     if (error) {
-      throw new Error(error.message);
+      throw normalizeAuthException(error, 'Google OAuth failed.');
     }
-  };
-
-  const signInDemo = (account: DemoAccountKey): UserProfile => {
-    const demoUser = { ...DEMO_ACCOUNTS[account], updatedAt: new Date().toISOString() };
-    setPasswordRecovery(false);
-    setAuthCallbackError(null);
-    setAuthCallbackNotice(null);
-    setAuthCallbackMode(null);
-    setVerifiedRedirectToDashboard(false);
-    setUser(demoUser);
-    return demoUser;
   };
 
   const signInWithEmail = async (email: string, password: string): Promise<UserProfile> => {
@@ -361,7 +338,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       email: cleanEmail,
       password,
     });
-    if (error) throw new Error(error.message);
+    if (error) throw normalizeAuthException(error, 'Unable to sign in.');
     if (!data.user) throw new Error('Authentication did not return a valid user.');
     const profile = await fetchSupabaseUserProfile(supabase, data.user);
     setPasswordRecovery(false);
@@ -402,7 +379,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         },
       },
     });
-    if (error) throw new Error(error.message);
+    if (error) throw normalizeAuthException(error, 'Unable to create account.');
+
+    // Duplicate account prevention when Supabase email confirmation obfuscates existing accounts
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      throw new Error(
+        'An account with this email already exists. Please sign in or use Forgot Password to recover access.'
+      );
+    }
 
     if (data.session && data.user) {
       const profile = await fetchSupabaseUserProfile(supabase, data.user);
@@ -423,7 +407,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         emailRedirectTo,
       },
     });
-    if (error) throw new Error(error.message);
+    if (error) throw normalizeAuthException(error, 'Failed to resend confirmation email.');
   };
 
   const sendPasswordReset = async (email: string): Promise<void> => {
@@ -432,13 +416,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
       redirectTo,
     });
-    if (error) throw new Error(error.message);
+    if (error) throw normalizeAuthException(error, 'Unable to send password recovery email.');
   };
 
   const completePasswordReset = async (newPassword: string): Promise<void> => {
     const supabase = await requireSupabase();
     const { data, error } = await supabase.auth.updateUser({ password: newPassword });
-    if (error) throw new Error(error.message);
+    if (error) throw normalizeAuthException(error, 'Password update failed.');
     setPasswordRecovery(false);
     setAuthCallbackMode(null);
     if (data.user) {
@@ -447,27 +431,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const changePassword = async (newPassword: string): Promise<void> => {
+    const supabase = await requireSupabase();
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) throw normalizeAuthException(error, 'Failed to update password.');
+  };
+
   const updateUserProfile = async (updates: { displayName: string; phone?: string }) => {
-    if (!user) return;
+    if (!user) throw new Error('You must be signed in to update your profile.');
     const cleanName = clampText(updates.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
-
-    if (user.authMode === 'supabase') {
-      const supabase = await requireSupabase();
-      await supabase.auth.updateUser({ data: { display_name: cleanName } });
-      await updateSupabaseUserProfile(supabase, user.uid, {
-        displayName: cleanName,
-        phone: updates.phone,
-      });
-      setUser({
-        ...user,
-        displayName: cleanName,
-        phone: updates.phone ?? user.phone,
-        updatedAt: new Date().toISOString(),
-      });
-      return;
-    }
-
-    // Demo mode profile update in state
+    const supabase = await requireSupabase();
+    await supabase.auth.updateUser({ data: { display_name: cleanName } });
+    await updateSupabaseUserProfile(supabase, user.uid, {
+      displayName: cleanName,
+      phone: updates.phone,
+    });
     setUser({
       ...user,
       displayName: cleanName,
@@ -477,11 +455,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const signOut = async () => {
-    if (user?.authMode === 'supabase') {
-      const supabase = await getSupabaseClient();
-      if (supabase) {
-        await supabase.auth.signOut();
-      }
+    const supabase = await getSupabaseClient();
+    if (supabase) {
+      await supabase.auth.signOut();
     }
     setPasswordRecovery(false);
     setAuthCallbackError(null);
@@ -497,6 +473,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         authReady,
         supabaseConfigured,
+        supabaseUrl,
+        googleEnabled,
         authRedirectUrl,
         passwordRecovery,
         authCallbackError,
@@ -510,13 +488,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setVerifiedRedirectToDashboard(false);
         },
         clearPasswordRecovery: () => setPasswordRecovery(false),
+        refreshUserProfile,
         signInWithGoogle,
-        signInDemo,
         signInWithEmail,
         signUpWithEmail,
         resendVerificationEmail,
         sendPasswordReset,
         completePasswordReset,
+        changePassword,
         updateUserProfile,
         signOut,
       }}

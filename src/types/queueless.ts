@@ -37,9 +37,41 @@ export interface UserProfile {
   branchId?: string;
   assignedCounterId?: string;
   assignedServiceId?: string;
-  authMode: 'supabase' | 'demo';
+  authMode: 'supabase';
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PublicLandingSnapshot {
+  orgCount: number;
+  queueCount: number;
+  waitingCount: number;
+  completedCount: number;
+  eventsCount: number;
+  onlineCounters: number;
+  totalCounters: number;
+  avgWaitMin: number;
+  organizations: Array<{
+    id: string;
+    name: string;
+    category: OrganizationCategory;
+    city: string;
+    activeCounters: number;
+  }>;
+  queues: Array<{
+    id: string;
+    orgId: string;
+    serviceName: string;
+    waitingCount: number;
+    activeCounters: number;
+    avgDurationMin: number;
+    currentServingNumber: number;
+  }>;
+  hourlyEvents: Array<{
+    hour: string;
+    arrivals: number;
+    wait: number;
+  }>;
 }
 
 export interface Organization {

@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   ClipboardList,
   History,
+  KeyRound,
   LayoutDashboard,
   Megaphone,
   Play,
@@ -14,10 +15,12 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
 import { useQueueData } from '../context/QueueDataContext';
 import { DashboardLayout, SidebarNavItem } from '../layouts/DashboardLayout';
+import { CounterStatus } from '../types/queueless';
 
 export function StaffDashboard({ onExitToHome }: { onExitToHome: () => void }) {
-  const { user } = useAuth();
+  const { user, updateUserProfile, changePassword } = useAuth();
   const {
+    schemaMissing,
     organizations,
     services,
     counters,
@@ -28,16 +31,37 @@ export function StaffDashboard({ onExitToHome }: { onExitToHome: () => void }) {
     actionBusy,
     callNextCustomer,
     updateTokenStatus,
+    updateCounterStatus,
   } = useQueueData();
 
   const [activeTab, setActiveTab] = useState('desk');
   const [qrInput, setQrInput] = useState('');
   const [qrFeedback, setQrFeedback] = useState<string | null>(null);
   const [skipReason, setSkipReason] = useState('Absent when called');
+  const [profileName, setProfileName] = useState(user?.displayName || '');
+  const [profilePhone, setProfilePhone] = useState(user?.phone || '');
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileSaved, setProfileSaved] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSaved, setPasswordSaved] = useState(false);
+
+  useEffect(() => {
+    if (user) {
+      setProfileName(user.displayName || '');
+      setProfilePhone(user.phone || '');
+    }
+  }, [user?.uid, user?.displayName, user?.phone]);
 
   // Scope strictly to the staff member's authorized organization
-  const authorizedOrgId = user?.orgId || activeOrgId;
+  const authorizedOrgId = user?.orgId || (user?.role === 'platform_admin' ? activeOrgId : '');
   const org = organizations.find((o) => o.id === authorizedOrgId);
+  const isUnassignedStaff = Boolean(
+    !schemaMissing && user && user.role === 'staff' && !user.orgId
+  );
 
   const assignedCounter =
     counters.find((c) => c.id === user?.assignedCounterId) ||
@@ -79,7 +103,11 @@ export function StaffDashboard({ onExitToHome }: { onExitToHome: () => void }) {
   const staffHistory = useMemo(
     () =>
       serviceEvents
-        .filter((e) => e.orgId === authorizedOrgId && (!user || e.staffUid === user.uid || user.authMode === 'demo'))
+        .filter(
+          (e) =>
+            e.orgId === authorizedOrgId &&
+            (!user || e.staffUid === user.uid || user.role === 'platform_admin')
+        )
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
     [serviceEvents, authorizedOrgId, user]
   );
@@ -116,27 +144,110 @@ export function StaffDashboard({ onExitToHome }: { onExitToHome: () => void }) {
     }
   };
 
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setProfileError(null);
+    setProfileSaved(false);
+    setProfileBusy(true);
+    try {
+      await updateUserProfile({ displayName: profileName, phone: profilePhone });
+      setProfileSaved(true);
+      setTimeout(() => setProfileSaved(false), 2500);
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Unable to save profile.');
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handlePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
+    setPasswordSaved(false);
+    if (newPassword.length < 8) {
+      setPasswordError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError('Passwords do not match.');
+      return;
+    }
+    setPasswordBusy(true);
+    try {
+      await changePassword(newPassword);
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordSaved(true);
+      setTimeout(() => setPasswordSaved(false), 3000);
+    } catch (err) {
+      setPasswordError(err instanceof Error ? err.message : 'Unable to update password.');
+    } finally {
+      setPasswordBusy(false);
+    }
+  };
+
   return (
     <DashboardLayout
       title="Staff Counter Workspace"
-      subtitle={`${org?.name || 'Organization'} · ${assignedCounter?.name || 'Counter 1'} · ${assignedService?.name || 'Service Desk'}`}
+      subtitle={`${org?.name || 'Unassigned Organization'} · ${assignedCounter?.name || 'No Counter Assigned'} · ${assignedService?.name || 'Service Desk'}`}
       navItems={navItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       onExitToHome={onExitToHome}
     >
+      {isUnassignedStaff && (
+        <div className="mb-6 rounded-2xl bg-white dark:bg-[#192638] border border-[#00C9E8]/40 p-6 space-y-2">
+          <h2 className="font-display text-base font-semibold">
+            Your Staff account is not linked to an organization yet
+          </h2>
+          <p className="text-xs text-[#475569] dark:text-[#9BAEC2] leading-relaxed">
+            Ask your Organization Admin to assign your account email (
+            <span className="font-mono-tabular font-semibold text-[#007BFF] dark:text-[#00C9E8]">
+              {user?.email}
+            </span>
+            ) under <span className="font-semibold">Staff &rarr; Assign Registered Staff by Email</span>. Once assigned, your counter and queue controls will appear automatically.
+          </p>
+        </div>
+      )}
+
       {activeTab === 'desk' && (
         <div className="space-y-6">
           {/* Assigned Counter Header Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-5">
-              <div className="text-xs text-[#475569] dark:text-[#9BAEC2]">Assigned Counter</div>
-              <div className="font-display text-lg font-bold mt-1 text-[#007BFF] dark:text-[#00C9E8]">
-                {assignedCounter?.name || 'Counter A1'}
+            <div className="rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs text-[#475569] dark:text-[#9BAEC2]">Assigned Counter</div>
+                {assignedCounter && (
+                  <span className="font-mono-tabular text-[11px] font-semibold text-[#17A2A8] dark:text-[#36D6B0]">
+                    {assignedCounter.status}
+                  </span>
+                )}
               </div>
-              <div className="text-xs text-[#475569] dark:text-[#9BAEC2] mt-0.5">
-                {assignedService?.name || 'Outpatient Consultation'}
+              <div className="font-display text-lg font-bold text-[#007BFF] dark:text-[#00C9E8]">
+                {assignedCounter?.name || 'Not Assigned'}
               </div>
+              <div className="text-xs text-[#475569] dark:text-[#9BAEC2]">
+                {assignedService?.name || 'No service assigned'}
+              </div>
+              {assignedCounter && (
+                <div className="flex items-center gap-1.5 pt-1">
+                  {(['Online', 'Paused', 'Offline'] as CounterStatus[]).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      disabled={actionBusy || assignedCounter.status === st}
+                      onClick={() => updateCounterStatus(assignedCounter.id, st)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                        assignedCounter.status === st
+                          ? 'bg-[#007BFF] text-white border-[#007BFF]'
+                          : 'border-[#DCE4EE] dark:border-[#26394D] text-[#475569] dark:text-[#9BAEC2] hover:border-[#00C9E8]'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-5">
               <div className="text-xs text-[#475569] dark:text-[#9BAEC2]">Customers Waiting</div>
@@ -442,24 +553,123 @@ export function StaffDashboard({ onExitToHome }: { onExitToHome: () => void }) {
       )}
 
       {activeTab === 'profile' && (
-        <div className="max-w-lg rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-6 space-y-3 text-sm">
-          <h2 className="font-display text-base font-semibold">Staff Authorization Profile</h2>
-          <div className="flex justify-between py-2 border-b border-[#DCE4EE] dark:border-[#26394D]">
-            <span className="text-[#475569] dark:text-[#9BAEC2]">Operator</span>
-            <span className="font-semibold">{user?.displayName}</span>
+        <div className="max-w-xl space-y-6">
+          <div className="rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-6 space-y-3 text-sm">
+            <h2 className="font-display text-base font-semibold">Staff Authorization Profile</h2>
+            <div className="flex justify-between py-2 border-b border-[#DCE4EE] dark:border-[#26394D]">
+              <span className="text-[#475569] dark:text-[#9BAEC2]">Operator</span>
+              <span className="font-semibold">{user?.displayName}</span>
+            </div>
+            <div className="flex justify-between py-2 border-b border-[#DCE4EE] dark:border-[#26394D]">
+              <span className="text-[#475569] dark:text-[#9BAEC2]">Email</span>
+              <span className="font-mono-tabular text-xs">{user?.email}</span>
+            </div>
+            <div className="flex justify-between py-2 border-b border-[#DCE4EE] dark:border-[#26394D]">
+              <span className="text-[#475569] dark:text-[#9BAEC2]">Organization</span>
+              <span className="font-semibold">{org?.name || 'Unassigned'}</span>
+            </div>
+            <div className="flex justify-between py-2 border-b border-[#DCE4EE] dark:border-[#26394D]">
+              <span className="text-[#475569] dark:text-[#9BAEC2]">Assigned Counter</span>
+              <span className="font-mono-tabular font-semibold">{assignedCounter?.name || 'Not assigned'}</span>
+            </div>
+            <div className="flex justify-between py-2">
+              <span className="text-[#475569] dark:text-[#9BAEC2]">Assigned Service</span>
+              <span className="font-semibold">{assignedService?.name || 'Not assigned'}</span>
+            </div>
           </div>
-          <div className="flex justify-between py-2 border-b border-[#DCE4EE] dark:border-[#26394D]">
-            <span className="text-[#475569] dark:text-[#9BAEC2]">Organization</span>
-            <span className="font-semibold">{org?.name || authorizedOrgId}</span>
-          </div>
-          <div className="flex justify-between py-2 border-b border-[#DCE4EE] dark:border-[#26394D]">
-            <span className="text-[#475569] dark:text-[#9BAEC2]">Assigned Counter</span>
-            <span className="font-mono-tabular font-semibold">{assignedCounter?.name || 'Counter A1'}</span>
-          </div>
-          <div className="flex justify-between py-2">
-            <span className="text-[#475569] dark:text-[#9BAEC2]">Assigned Service</span>
-            <span className="font-semibold">{assignedService?.name || 'Outpatient Consultation'}</span>
-          </div>
+
+          <form
+            onSubmit={handleSaveProfile}
+            className="rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-6 space-y-4"
+          >
+            <h2 className="font-display text-base font-semibold">Update Operator Profile</h2>
+            {profileError && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-400">
+                {profileError}
+              </div>
+            )}
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Display Name</label>
+              <input
+                type="text"
+                required
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Phone Number</label>
+              <input
+                type="tel"
+                value={profilePhone}
+                onChange={(e) => setProfilePhone(e.target.value)}
+                placeholder="+1 (415) 555-0100"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
+              />
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="submit"
+                disabled={profileBusy}
+                className="px-4 py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {profileBusy ? 'Saving...' : 'Save Profile'}
+              </button>
+              {profileSaved && <span className="text-xs text-[#17A2A8] dark:text-[#36D6B0]">Saved</span>}
+            </div>
+          </form>
+
+          <form
+            onSubmit={handlePasswordChange}
+            className="rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[#00C9E8]" />
+              <h2 className="font-display text-base font-semibold">Change Password</h2>
+            </div>
+            {passwordError && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-400">
+                {passwordError}
+              </div>
+            )}
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">New Password</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Minimum 8 characters"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Confirm New Password</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Re-enter new password"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
+              />
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="submit"
+                disabled={passwordBusy}
+                className="px-4 py-2.5 rounded-xl bg-[#17A2A8] hover:bg-[#148B90] text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {passwordBusy ? 'Updating...' : 'Update Password'}
+              </button>
+              {passwordSaved && (
+                <span className="text-xs text-[#17A2A8] dark:text-[#36D6B0]">Password updated</span>
+              )}
+            </div>
+          </form>
         </div>
       )}
     </DashboardLayout>

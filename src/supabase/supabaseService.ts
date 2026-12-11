@@ -4,8 +4,10 @@ import {
   BLUEPRINT_LIMITS,
   Branch,
   Counter,
+  CounterStatus,
   Organization,
   PredictionRecord,
+  PublicLandingSnapshot,
   QueueState,
   QueueToken,
   ServiceEvent,
@@ -16,6 +18,24 @@ import {
   UserRole,
   clampText,
 } from '../types/queueless';
+
+export function isSchemaMissingError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('could not find the table') ||
+    lower.includes('could not find the function') ||
+    lower.includes('schema cache') ||
+    lower.includes('does not exist')
+  );
+}
+
+function formatSupabaseDbError(err: { message?: string } | null | undefined, fallback: string): string {
+  const msg = err?.message || fallback;
+  if (isSchemaMissingError(msg)) {
+    return 'Database schema is not initialized yet. Run supabase/migrations/001_queueless_schema.sql in your Supabase Dashboard -> SQL Editor.';
+  }
+  return msg;
+}
 
 function mapOrg(row: Record<string, unknown>): Organization {
   return {
@@ -170,13 +190,40 @@ function mapPrediction(row: Record<string, unknown>): PredictionRecord {
     customersAhead: Number(row.customers_ahead || 0),
     activeCounters: Number(row.active_counters || 1),
     predictedWaitMin: Number(row.predicted_wait_min || 0),
-    actualWaitMin: row.actual_wait_min !== null && row.actual_wait_min !== undefined
-      ? Number(row.actual_wait_min)
-      : undefined,
+    actualWaitMin:
+      row.actual_wait_min !== null && row.actual_wait_min !== undefined
+        ? Number(row.actual_wait_min)
+        : undefined,
     modelVersion: String(row.model_version),
     anomalyFlag: Boolean(row.anomaly_flag),
     createdAt: String(row.created_at),
   };
+}
+
+export async function fetchPublicLandingSnapshot(
+  supabase: SupabaseClient
+): Promise<{ snapshot: PublicLandingSnapshot | null; schemaMissing: boolean }> {
+  const { data, error } = await supabase.rpc('get_public_landing_snapshot');
+  if (error) {
+    return { snapshot: null, schemaMissing: isSchemaMissingError(error.message) };
+  }
+  return { snapshot: (data as PublicLandingSnapshot) || null, schemaMissing: false };
+}
+
+export async function submitContactInquirySupabase(
+  supabase: SupabaseClient,
+  params: { email: string; message: string }
+): Promise<void> {
+  const cleanEmail = params.email.trim().toLowerCase().slice(0, 200);
+  const cleanMessage = params.message.trim().slice(0, 2000);
+  const { error } = await supabase.from('contact_inquiries').insert({
+    email: cleanEmail,
+    message: cleanMessage,
+    status: 'new',
+  });
+  if (error) {
+    throw new Error(formatSupabaseDbError(error, 'Unable to submit contact inquiry.'));
+  }
 }
 
 export async function fetchSupabaseUserProfile(
@@ -196,7 +243,12 @@ export async function fetchSupabaseUserProfile(
     .maybeSingle();
 
   const fallbackName = clampText(
-    String(sbUser.user_metadata?.display_name || sbUser.user_metadata?.full_name || sbUser.email?.split('@')[0] || 'QUEUELESS User'),
+    String(
+      sbUser.user_metadata?.display_name ||
+        sbUser.user_metadata?.full_name ||
+        sbUser.email?.split('@')[0] ||
+        'QUEUELESS User'
+    ),
     BLUEPRINT_LIMITS.DISPLAY_NAME_MAX
   );
 
@@ -240,7 +292,7 @@ export async function updateSupabaseUserProfile(
     .from('profiles')
     .update({ display_name: cleanName, updated_at: new Date().toISOString() })
     .eq('id', uid);
-  if (profErr) throw new Error(profErr.message);
+  if (profErr) throw new Error(formatSupabaseDbError(profErr, 'Failed updating profile.'));
 
   if (typeof updates.phone === 'string') {
     const { error: privErr } = await supabase
@@ -250,7 +302,7 @@ export async function updateSupabaseUserProfile(
         updated_at: new Date().toISOString(),
       })
       .eq('user_id', uid);
-    if (privErr) throw new Error(privErr.message);
+    if (privErr) throw new Error(formatSupabaseDbError(privErr, 'Failed updating contact phone.'));
   }
 }
 
@@ -260,23 +312,22 @@ export async function fetchOrganizations(supabase: SupabaseClient): Promise<Orga
     .select('*')
     .eq('is_active', true)
     .order('created_at', { ascending: false })
-    .limit(25);
-  if (error) throw new Error(error.message);
+    .limit(50);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed loading organizations.'));
   return (data || []).map((r) => mapOrg(r as Record<string, unknown>));
 }
 
-export async function fetchOrgSubcollections(
-  supabase: SupabaseClient,
-  orgId: string
+export async function fetchDirectorySubcollections(
+  supabase: SupabaseClient
 ): Promise<{ branches: Branch[]; services: ServiceItem[]; queues: QueueState[] }> {
   const [bRes, sRes, qRes] = await Promise.all([
-    supabase.from('branches').select('*').eq('org_id', orgId).eq('is_active', true).limit(20),
-    supabase.from('services').select('*').eq('org_id', orgId).eq('is_active', true).limit(30),
-    supabase.from('queues').select('*').eq('org_id', orgId).limit(30),
+    supabase.from('branches').select('*').eq('is_active', true).limit(100),
+    supabase.from('services').select('*').eq('is_active', true).limit(150),
+    supabase.from('queues').select('*').limit(150),
   ]);
-  if (bRes.error) throw new Error(bRes.error.message);
-  if (sRes.error) throw new Error(sRes.error.message);
-  if (qRes.error) throw new Error(qRes.error.message);
+  if (bRes.error) throw new Error(formatSupabaseDbError(bRes.error, 'Failed loading branches.'));
+  if (sRes.error) throw new Error(formatSupabaseDbError(sRes.error, 'Failed loading services.'));
+  if (qRes.error) throw new Error(formatSupabaseDbError(qRes.error, 'Failed loading queues.'));
 
   return {
     branches: (bRes.data || []).map((r) => mapBranch(r as Record<string, unknown>)),
@@ -294,8 +345,8 @@ export async function fetchCustomerTokens(
     .select('*')
     .eq('customer_uid', customerUid)
     .order('created_at', { ascending: false })
-    .limit(50);
-  if (error) throw new Error(error.message);
+    .limit(60);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed loading your tokens.'));
   return (data || []).map((r) => mapToken(r as Record<string, unknown>));
 }
 
@@ -308,8 +359,8 @@ export async function fetchOrgTokens(
     .select('*')
     .eq('org_id', orgId)
     .order('ticket_number', { ascending: true })
-    .limit(100);
-  if (error) throw new Error(error.message);
+    .limit(150);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed loading organization tokens.'));
   return (data || []).map((r) => mapToken(r as Record<string, unknown>));
 }
 
@@ -323,26 +374,26 @@ export async function fetchOrgOperations(
   predictions: PredictionRecord[];
 }> {
   const [cRes, stRes, evRes, prRes] = await Promise.all([
-    supabase.from('counters').select('*').eq('org_id', orgId).limit(30),
-    supabase.from('staff_members').select('*').eq('org_id', orgId).limit(40),
+    supabase.from('counters').select('*').eq('org_id', orgId).limit(50),
+    supabase.from('staff_members').select('*').eq('org_id', orgId).limit(60),
     supabase
       .from('service_events')
       .select('*')
       .eq('org_id', orgId)
       .order('created_at', { ascending: false })
-      .limit(60),
+      .limit(80),
     supabase
       .from('prediction_records')
       .select('*')
       .eq('org_id', orgId)
       .order('created_at', { ascending: false })
-      .limit(50),
+      .limit(60),
   ]);
 
-  if (cRes.error) throw new Error(cRes.error.message);
-  if (stRes.error) throw new Error(stRes.error.message);
-  if (evRes.error) throw new Error(evRes.error.message);
-  if (prRes.error) throw new Error(prRes.error.message);
+  if (cRes.error) throw new Error(formatSupabaseDbError(cRes.error, 'Failed loading counters.'));
+  if (stRes.error) throw new Error(formatSupabaseDbError(stRes.error, 'Failed loading staff.'));
+  if (evRes.error) throw new Error(formatSupabaseDbError(evRes.error, 'Failed loading events.'));
+  if (prRes.error) throw new Error(formatSupabaseDbError(prRes.error, 'Failed loading predictions.'));
 
   return {
     counters: (cRes.data || []).map((r) => mapCounter(r as Record<string, unknown>)),
@@ -361,8 +412,8 @@ export async function fetchUserNotifications(
     .select('*')
     .eq('user_id', userId)
     .order('created_at', { ascending: false })
-    .limit(30);
-  if (error) throw new Error(error.message);
+    .limit(40);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed loading notifications.'));
   return (data || []).map((r) => mapNotification(r as Record<string, unknown>));
 }
 
@@ -376,31 +427,13 @@ export function subscribeSupabaseRealtime(
 ): () => void {
   const channel = supabase
     .channel(`queueless_live_${params.userId}_${params.orgId || 'global'}`)
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'organizations' },
-      () => params.onSync()
-    )
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'queues' },
-      () => params.onSync()
-    )
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'queue_tokens' },
-      () => params.onSync()
-    )
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'counters' },
-      () => params.onSync()
-    )
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'service_events' },
-      () => params.onSync()
-    )
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'organizations' }, () => params.onSync())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'services' }, () => params.onSync())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'queues' }, () => params.onSync())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'queue_tokens' }, () => params.onSync())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'counters' }, () => params.onSync())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'staff_members' }, () => params.onSync())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'service_events' }, () => params.onSync())
     .on(
       'postgres_changes',
       {
@@ -427,7 +460,7 @@ export async function joinQueueSupabaseTx(
     p_org_id: orgId,
     p_service_id: serviceId,
   });
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed to join queue.'));
   return mapToken(data as Record<string, unknown>);
 }
 
@@ -442,7 +475,7 @@ export async function callNextTokenSupabaseTx(
     p_queue_id: queueId,
     p_counter_id: counterId || null,
   });
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed to call next token.'));
   return mapToken(data as Record<string, unknown>);
 }
 
@@ -461,8 +494,16 @@ export async function updateTokenStatusSupabaseTx(
     p_skip_reason: params.skipReason || null,
     p_target_queue_id: params.targetQueueId || null,
   });
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed to update token.'));
   return mapToken(data as Record<string, unknown>);
+}
+
+export async function deleteCustomerHistoryTokenSupabase(
+  supabase: SupabaseClient,
+  tokenId: string
+): Promise<void> {
+  const { error } = await supabase.from('queue_tokens').delete().eq('id', tokenId);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Unable to delete token record.'));
 }
 
 export async function markNotificationsReadSupabase(
@@ -474,7 +515,15 @@ export async function markNotificationsReadSupabase(
     .update({ read: true })
     .eq('user_id', userId)
     .eq('read', false);
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed marking notifications read.'));
+}
+
+export async function deleteNotificationSupabase(
+  supabase: SupabaseClient,
+  notificationId: string
+): Promise<void> {
+  const { error } = await supabase.from('notifications').delete().eq('id', notificationId);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed deleting notification.'));
 }
 
 export async function createOrganizationSupabaseTx(
@@ -492,12 +541,141 @@ export async function createOrganizationSupabaseTx(
     p_city: clampText(params.city, BLUEPRINT_LIMITS.CITY_MAX),
     p_address: clampText(params.address, BLUEPRINT_LIMITS.ADDRESS_MAX),
   });
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed creating organization.'));
   return String(data);
 }
 
-export async function seedSampleOrgSupabaseTx(supabase: SupabaseClient): Promise<string> {
-  const { data, error } = await supabase.rpc('seed_sample_org_tx');
-  if (error) throw new Error(error.message);
+export async function updateOrganizationSupabase(
+  supabase: SupabaseClient,
+  orgId: string,
+  updates: {
+    name: string;
+    category: Organization['category'];
+    city: string;
+    address: string;
+  }
+): Promise<void> {
+  const { error } = await supabase
+    .from('organizations')
+    .update({
+      name: clampText(updates.name, BLUEPRINT_LIMITS.ORG_NAME_MAX),
+      category: updates.category,
+      city: clampText(updates.city, BLUEPRINT_LIMITS.CITY_MAX),
+      address: clampText(updates.address, BLUEPRINT_LIMITS.ADDRESS_MAX),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', orgId);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed updating organization.'));
+}
+
+export async function deleteOrganizationSupabase(
+  supabase: SupabaseClient,
+  orgId: string
+): Promise<void> {
+  const { error } = await supabase.from('organizations').delete().eq('id', orgId);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed deleting organization.'));
+}
+
+export async function createServiceSupabaseTx(
+  supabase: SupabaseClient,
+  params: {
+    orgId: string;
+    name: string;
+    category: string;
+    prefix: string;
+    avgDurationMin: number;
+    activeCounters: number;
+  }
+): Promise<string> {
+  const { data, error } = await supabase.rpc('create_service_tx', {
+    p_org_id: params.orgId,
+    p_name: clampText(params.name, BLUEPRINT_LIMITS.SERVICE_NAME_MAX),
+    p_category: clampText(params.category, 80),
+    p_prefix: clampText(params.prefix.toUpperCase(), BLUEPRINT_LIMITS.PREFIX_MAX),
+    p_avg_duration_min: Math.max(1, Math.min(240, Math.round(params.avgDurationMin))),
+    p_active_counters: Math.max(1, Math.min(50, Math.round(params.activeCounters))),
+  });
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed creating service.'));
   return String(data);
+}
+
+export async function deleteServiceSupabase(
+  supabase: SupabaseClient,
+  serviceId: string
+): Promise<void> {
+  const { error } = await supabase.from('services').delete().eq('id', serviceId);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed deleting service.'));
+}
+
+export async function createCounterSupabase(
+  supabase: SupabaseClient,
+  params: {
+    orgId: string;
+    branchId: string;
+    serviceId: string;
+    name: string;
+  }
+): Promise<void> {
+  const id = `cnt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const { error } = await supabase.from('counters').insert({
+    id,
+    org_id: params.orgId,
+    branch_id: params.branchId,
+    service_id: params.serviceId,
+    name: clampText(params.name, 60),
+    status: 'Online',
+  });
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed creating counter.'));
+}
+
+export async function updateCounterStatusSupabase(
+  supabase: SupabaseClient,
+  counterId: string,
+  status: CounterStatus
+): Promise<void> {
+  const { error } = await supabase
+    .from('counters')
+    .update({ status, updated_at: new Date().toISOString() })
+    .eq('id', counterId);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed updating counter status.'));
+}
+
+export async function deleteCounterSupabase(
+  supabase: SupabaseClient,
+  counterId: string
+): Promise<void> {
+  const { error } = await supabase.from('counters').delete().eq('id', counterId);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed deleting counter.'));
+}
+
+export async function assignStaffByEmailSupabaseTx(
+  supabase: SupabaseClient,
+  params: {
+    orgId: string;
+    email: string;
+    counterId?: string;
+    serviceId?: string;
+  }
+): Promise<string> {
+  const { data, error } = await supabase.rpc('assign_staff_by_email_tx', {
+    p_org_id: params.orgId,
+    p_email: params.email.trim().toLowerCase(),
+    p_counter_id: params.counterId || null,
+    p_service_id: params.serviceId || null,
+  });
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed assigning staff member.'));
+  return String(data);
+}
+
+export async function removeStaffMemberSupabase(
+  supabase: SupabaseClient,
+  orgId: string,
+  uid: string
+): Promise<void> {
+  const { error } = await supabase
+    .from('staff_members')
+    .delete()
+    .eq('org_id', orgId)
+    .eq('uid', uid);
+  if (error) throw new Error(formatSupabaseDbError(error, 'Failed removing staff member.'));
 }

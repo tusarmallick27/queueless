@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  Building2,
   CheckCircle2,
+  Info,
   KeyRound,
   Lock,
   Mail,
@@ -9,9 +11,10 @@ import {
   ShieldCheck,
   User,
   UserCheck,
+  Users,
 } from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
-import { DemoAccountKey, useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/AuthContext';
 import { UserRole } from '../types/queueless';
 
 export type AuthViewMode = 'signin' | 'signup' | 'forgot' | 'reset' | 'verify';
@@ -25,12 +28,13 @@ interface AuthPagesProps {
 export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPagesProps) {
   const {
     supabaseConfigured,
+    supabaseUrl,
+    googleEnabled,
     passwordRecovery,
     authCallbackError,
     authCallbackNotice,
     clearAuthCallbackState,
     signInWithGoogle,
-    signInDemo,
     signInWithEmail,
     signUpWithEmail,
     resendVerificationEmail,
@@ -87,11 +91,6 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
     }
   };
 
-  const handleDemoLogin = (key: DemoAccountKey) => {
-    const profile = signInDemo(key);
-    onAuthenticated(profile.role);
-  };
-
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -110,7 +109,9 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
           // Ignore storage errors
         }
         setMode('verify');
-        setNotice('Please confirm your email address using the link sent to your inbox, or resend it below.');
+        setNotice(
+          'Please confirm your email address using the link sent to your inbox, or resend it below.'
+        );
       } else {
         setError(msg);
       }
@@ -124,12 +125,20 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
     setError(null);
     setNotice(null);
     clearAuthCallbackState();
+    if (displayName.trim().length < 2) {
+      setError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
     setBusy(true);
     try {
       const res = await signUpWithEmail({ email, password, displayName, role });
       if (res.requiresEmailVerification || !res.user) {
         setNotice(
-          `Confirmation email sent to ${email}. Open the verification link in your inbox, then sign in.`
+          `Confirmation email sent to ${email.trim().toLowerCase()}. Open the verification link in your inbox, then sign in.`
         );
         setMode('verify');
       } else {
@@ -149,7 +158,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
     setBusy(true);
     try {
       await resendVerificationEmail(email);
-      setNotice(`Verification link re-sent to ${email}. Please check your inbox.`);
+      setNotice(`Verification link re-sent to ${email.trim().toLowerCase()}. Please check your inbox.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to resend verification email.');
     } finally {
@@ -164,7 +173,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
     try {
       await sendPasswordReset(email);
       setNotice(
-        `Password recovery email sent to ${email}. Open the link in your email to set a new password.`
+        `Password recovery email sent to ${email.trim().toLowerCase()}. Open the link in your email to set a new password.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send password recovery email.');
@@ -176,6 +185,10 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (newPassword.length < 8) {
+      setError('New password must be at least 8 characters.');
+      return;
+    }
     if (newPassword !== confirmPassword) {
       setError('Passwords do not match.');
       return;
@@ -191,6 +204,16 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
       setBusy(false);
     }
   };
+
+  const handlePreselectRoleForSignup = (selectedRole: UserRole) => {
+    setError(null);
+    setNotice(null);
+    clearAuthCallbackState();
+    setRole(selectedRole);
+    setMode('signup');
+  };
+
+  const callbackBase = supabaseUrl ? `${supabaseUrl.replace(/\/+$/, '')}/auth/v1/callback` : '';
 
   return (
     <div className="min-h-screen bg-[#0B1220] text-[#F4F8FC] flex flex-col justify-between p-4 sm:p-8">
@@ -218,8 +241,8 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
               {mode === 'reset' && 'Set a new password'}
             </h1>
             <p className="text-sm text-[#9BAEC2] mt-1">
-              {mode === 'signin' && 'Access real-time Supabase PostgreSQL queues or your organization console.'}
-              {mode === 'signup' && 'Register as a Customer, Organization Admin, or Staff Member.'}
+              {mode === 'signin' && 'Access live Supabase PostgreSQL queues, QR tokens, and operations dashboards.'}
+              {mode === 'signup' && 'Register a persistent Supabase account as a Customer, Organization Admin, or Staff Member.'}
               {mode === 'verify' && 'Verify your email using the Supabase confirmation link sent to your inbox.'}
               {mode === 'forgot' && 'Send a secure password recovery link to your registered email.'}
               {mode === 'reset' && 'Choose a strong new password for your QUEUELESS account.'}
@@ -228,7 +251,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
 
           {!supabaseConfigured && (
             <div className="mb-4 rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 text-xs text-amber-200">
-              Supabase environment configuration was not detected yet. Restart the server after saving SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY, or explore immediately with the Demo Sandbox on the right.
+              Supabase environment configuration was not detected. Configure <code className="text-[#00C9E8]">SUPABASE_URL</code> and <code className="text-[#00C9E8]">SUPABASE_PUBLISHABLE_KEY</code> in environment secrets and restart the server.
             </div>
           )}
 
@@ -246,15 +269,34 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
 
           {(mode === 'signin' || mode === 'signup') && (
             <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleGoogleSignIn}
-                className="w-full py-2.5 px-4 rounded-xl bg-[#192638] hover:bg-[#22334A] border border-[#26394D] text-sm font-semibold text-[#F4F8FC] flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60"
-              >
-                <ShieldCheck className="w-4 h-4 text-[#00C9E8]" />
-                <span>Continue with Google (Live Supabase Auth)</span>
-              </button>
+              {googleEnabled ? (
+                <button
+                  type="button"
+                  disabled={busy || !supabaseConfigured}
+                  onClick={handleGoogleSignIn}
+                  className="w-full py-2.5 px-4 rounded-xl bg-[#192638] hover:bg-[#22334A] border border-[#26394D] text-sm font-semibold text-[#F4F8FC] flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60"
+                >
+                  <ShieldCheck className="w-4 h-4 text-[#00C9E8]" />
+                  <span>Continue with Google</span>
+                </button>
+              ) : (
+                <div className="rounded-xl bg-[#192638] border border-[#26394D] p-3.5 text-xs text-[#9BAEC2] space-y-1.5">
+                  <div className="flex items-center gap-2 text-[#F4F8FC] font-medium">
+                    <Info className="w-4 h-4 text-[#00C9E8] shrink-0" />
+                    <span>Google OAuth Not Enabled in Supabase</span>
+                  </div>
+                  <p className="leading-relaxed">
+                    Enable <strong className="text-[#F4F8FC]">Google</strong> under{' '}
+                    <span className="text-[#00C9E8]">Authentication &rarr; Providers</span> in your Supabase Dashboard with your Google Client ID, Client Secret
+                    {callbackBase ? (
+                      <>
+                        , and callback URI <code className="text-[#36D6B0] break-all">{callbackBase}</code>
+                      </>
+                    ) : null}
+                    .
+                  </p>
+                </div>
+              )}
 
               <div className="relative my-5 flex items-center justify-center">
                 <div className="w-full border-t border-[#26394D]" />
@@ -314,7 +356,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
 
               <button
                 type="submit"
-                disabled={busy}
+                disabled={busy || !supabaseConfigured}
                 className="w-full py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold transition-colors disabled:opacity-60"
               >
                 {busy ? 'Signing in...' : 'Sign In'}
@@ -351,7 +393,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
                       minLength={2}
                       value={displayName}
                       onChange={(e) => setDisplayName(e.target.value)}
-                      placeholder="Alex Rivera"
+                      placeholder="Your full name"
                       className="w-full pl-10 pr-3.5 py-2.5 rounded-xl bg-[#0B1220] border border-[#26394D] text-sm text-[#F4F8FC] focus:outline-none focus:border-[#00C9E8]"
                     />
                   </div>
@@ -397,7 +439,7 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
 
               <button
                 type="submit"
-                disabled={busy}
+                disabled={busy || !supabaseConfigured}
                 className="w-full py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold transition-colors disabled:opacity-60"
               >
                 {busy ? 'Creating account...' : 'Create Account'}
@@ -439,8 +481,8 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
               </div>
               <button
                 type="submit"
-                disabled={busy}
-                className="w-full py-2.5 rounded-xl bg-[#17A2A8] hover:bg-[#148B90] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+                disabled={busy || !supabaseConfigured}
+                className="w-full py-2.5 rounded-xl bg-[#17A2A8] hover:bg-[#148B90] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>{busy ? 'Sending...' : 'Resend Confirmation Email'}</span>
@@ -475,8 +517,8 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
               </div>
               <button
                 type="submit"
-                disabled={busy}
-                className="w-full py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold"
+                disabled={busy || !supabaseConfigured}
+                className="w-full py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold disabled:opacity-60"
               >
                 {busy ? 'Sending recovery email...' : 'Send Password Reset Link'}
               </button>
@@ -526,8 +568,8 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
               </div>
               <button
                 type="submit"
-                disabled={busy}
-                className="w-full py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold"
+                disabled={busy || !supabaseConfigured}
+                className="w-full py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold disabled:opacity-60"
               >
                 {busy ? 'Updating password...' : 'Update Password'}
               </button>
@@ -535,60 +577,72 @@ export function AuthPages({ initialMode, onBackHome, onAuthenticated }: AuthPage
           )}
         </div>
 
-        {/* Demonstration Mode Role Launcher */}
+        {/* Role-Based Account Guide */}
         <div className="lg:col-span-5 rounded-2xl bg-[#192638] border border-[#26394D] p-6 space-y-5">
           <div>
             <div className="flex items-center gap-2 text-[#36D6B0] text-xs font-medium mb-1">
               <UserCheck className="w-4 h-4" />
-              <span>Interactive Demonstration Sandbox</span>
+              <span>Supabase Role Architecture</span>
             </div>
             <h2 className="font-display text-lg font-bold text-[#F4F8FC]">
-              Explore Role Workflows Instantly
+              Select Your Workspace Role
             </h2>
             <p className="text-xs text-[#9BAEC2] mt-1 leading-relaxed">
-              Test the complete Customer &rarr; Token &rarr; Admin &rarr; Staff &rarr; Customer update lifecycle using clearly isolated demonstration accounts.
+              Every account authenticates through Supabase Auth with PostgreSQL Row Level Security enforcing strict tenant and user permissions.
             </p>
           </div>
 
           <div className="space-y-2.5">
             {[
               {
-                key: 'customer' as DemoAccountKey,
-                title: 'Demo Customer · Alex Rivera',
-                desc: 'Browse services, join queues, generate QR tokens, and watch live turns.',
+                key: 'customer' as UserRole,
+                icon: User,
+                title: 'Customer Account',
+                desc: 'Browse registered service organizations, join queues with atomic tickets, and track QR passes live.',
               },
               {
-                key: 'org_admin' as DemoAccountKey,
-                title: 'Demo Organization Admin · Meridian Health',
-                desc: 'Manage live queues, call next tokens, inspect staff metrics & AI analytics.',
+                key: 'org_admin' as UserRole,
+                icon: Building2,
+                title: 'Organization Admin',
+                desc: 'Register your organization, configure services and counters, assign staff, and monitor AI wait forecasts.',
               },
               {
-                key: 'staff' as DemoAccountKey,
-                title: 'Demo Staff Counter · Dr. Elena Rostova',
-                desc: 'Operate Counter A1: call next, start service, mark absent, or complete.',
+                key: 'staff' as UserRole,
+                icon: Users,
+                title: 'Staff Counter Operator',
+                desc: 'Operate assigned service counters, scan QR tokens, call next in line, and log completions.',
               },
-              {
-                key: 'platform_admin' as DemoAccountKey,
-                title: 'Demo Platform Administrator',
-                desc: 'Oversee cross-organization queues and predictive accuracy telemetry.',
-              },
-            ].map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => handleDemoLogin(item.key)}
-                className="w-full text-left rounded-xl bg-[#111C2D] hover:bg-[#0B1220] border border-[#26394D] hover:border-[#00C9E8]/60 p-3.5 transition-colors"
-              >
-                <div className="text-sm font-semibold text-[#F4F8FC]">{item.title}</div>
-                <div className="text-xs text-[#9BAEC2] mt-0.5">{item.desc}</div>
-              </button>
-            ))}
+            ].map((item) => {
+              const Icon = item.icon;
+              const selected = mode === 'signup' && role === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => handlePreselectRoleForSignup(item.key)}
+                  className={`w-full text-left rounded-xl p-3.5 border transition-colors ${
+                    selected
+                      ? 'bg-[#0B1220] border-[#00C9E8]'
+                      : 'bg-[#111C2D] hover:bg-[#0B1220] border-[#26394D] hover:border-[#00C9E8]/60'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-[#F4F8FC] inline-flex items-center gap-2">
+                      <Icon className="w-4 h-4 text-[#00C9E8]" />
+                      {item.title}
+                    </span>
+                    <span className="text-[11px] text-[#00C9E8] font-medium">Register &rarr;</span>
+                  </div>
+                  <div className="text-xs text-[#9BAEC2] mt-1">{item.desc}</div>
+                </button>
+              );
+            })}
           </div>
 
           <div className="pt-3 border-t border-[#26394D] flex items-start gap-2 text-[11px] text-[#9BAEC2]">
             <CheckCircle2 className="w-4 h-4 text-[#00C9E8] shrink-0 mt-0.5" />
             <span>
-              Demo Sandbox data is strictly separated from live Supabase PostgreSQL records.
+              All logins, tokens, notifications, and analytics persist directly in your Supabase PostgreSQL project.
             </span>
           </div>
         </div>

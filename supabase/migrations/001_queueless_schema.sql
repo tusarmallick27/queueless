@@ -1,6 +1,6 @@
 -- ============================================================================
--- QUEUELESS — Supabase PostgreSQL Schema, RLS Policies, RPCs & Realtime Setup
--- Run this complete script in your Supabase Dashboard -> SQL Editor -> Run.
+-- QUEUELESS — Complete Supabase PostgreSQL Schema, RLS Policies, RPCs & Realtime
+-- Run this complete, idempotent script in Supabase Dashboard -> SQL Editor -> Run.
 -- ============================================================================
 
 -- 1. Extensions
@@ -180,6 +180,15 @@ CREATE TABLE IF NOT EXISTS public.analytics_snapshots (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Public Contact Inquiries persisted in PostgreSQL (write-only for visitors, read/manage by platform_admin)
+CREATE TABLE IF NOT EXISTS public.contact_inquiries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email text NOT NULL CHECK (char_length(TRIM(email)) BETWEEN 5 AND 200),
+  message text NOT NULL CHECK (char_length(TRIM(message)) BETWEEN 5 AND 2000),
+  status text NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'reviewed', 'archived')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- Indexes for fast queue lookups
 CREATE INDEX IF NOT EXISTS idx_queue_tokens_queue_status ON public.queue_tokens (queue_id, status, ticket_number);
 CREATE INDEX IF NOT EXISTS idx_queue_tokens_customer ON public.queue_tokens (customer_uid, created_at DESC);
@@ -187,6 +196,7 @@ CREATE INDEX IF NOT EXISTS idx_queue_tokens_org ON public.queue_tokens (org_id, 
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON public.notifications (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_service_events_org ON public.service_events (org_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_prediction_records_org ON public.prediction_records (org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_contact_inquiries_created ON public.contact_inquiries (created_at DESC);
 
 -- 3. Security Helper Functions (SECURITY DEFINER)
 CREATE OR REPLACE FUNCTION public.is_platform_admin()
@@ -244,7 +254,7 @@ AS $$
     OR public.is_org_staff(target_org_id);
 $$;
 
--- 4. Auth Trigger: Auto-create profile & isolated PII record on signup
+-- 4. Auth Triggers: Auto-create profile & isolated PII record, and keep email verification synced
 CREATE OR REPLACE FUNCTION public.handle_new_auth_user()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -295,7 +305,28 @@ CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_auth_user();
 
--- Prevent non-platform-admins from escalating their own role via direct table update
+CREATE OR REPLACE FUNCTION public.handle_auth_user_updated()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  UPDATE public.user_private_info
+  SET email = COALESCE(NEW.email, email),
+      email_verified = COALESCE(NEW.email_confirmed_at IS NOT NULL, false),
+      updated_at = now()
+  WHERE user_id = NEW.id;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS on_auth_user_email_confirmed ON auth.users;
+CREATE TRIGGER on_auth_user_email_confirmed
+  AFTER UPDATE OF email_confirmed_at, email ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_auth_user_updated();
+
+-- Prevent non-platform-admins from self-escalating roles or tampering with org assignments directly
 CREATE OR REPLACE FUNCTION public.guard_profile_role_change()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -303,8 +334,13 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 BEGIN
-  IF NEW.role IS DISTINCT FROM OLD.role AND NOT public.is_platform_admin() THEN
-    RAISE EXCEPTION 'Only platform administrators may modify account roles.';
+  IF current_setting('queueless.internal_rpc', true) IS DISTINCT FROM 'on' AND NOT public.is_platform_admin() THEN
+    IF NEW.role IS DISTINCT FROM OLD.role THEN
+      RAISE EXCEPTION 'Only platform administrators may modify account roles.';
+    END IF;
+    IF NEW.org_id IS DISTINCT FROM OLD.org_id AND NOT (NEW.org_id IS NOT NULL AND public.is_org_owner(NEW.org_id)) THEN
+      RAISE EXCEPTION 'Only organization owners or platform administrators may assign organization membership.';
+    END IF;
   END IF;
   NEW.updated_at := now();
   RETURN NEW;
@@ -316,7 +352,7 @@ CREATE TRIGGER trg_guard_profile_role_change
   BEFORE UPDATE ON public.profiles
   FOR EACH ROW EXECUTE FUNCTION public.guard_profile_role_change();
 
--- 5. Transactional Queue RPCs (Concurrency-Safe Row Locking)
+-- 5. Transactional Queue & Organization RPCs (Concurrency-Safe Row Locking)
 CREATE OR REPLACE FUNCTION public.recalculate_queue_positions_internal(p_queue_id text)
 RETURNS void
 LANGUAGE plpgsql
@@ -353,6 +389,8 @@ BEGIN
   WHERE id = p_queue_id;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.recalculate_queue_positions_internal(text) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION public.join_queue_tx(
   p_org_id text,
@@ -710,20 +748,22 @@ BEGIN
     RAISE EXCEPTION 'Authentication required.';
   END IF;
 
+  PERFORM set_config('queueless.internal_rpc', 'on', true);
+
   SELECT display_name INTO v_owner_name FROM public.profiles WHERE id = v_uid;
-  v_org_id := 'org_' || REGEXP_REPLACE(LOWER(LEFT(TRIM(p_name), 24)), '[^a-z0-9]+', '_', 'g') || '_' || v_suffix;
+  v_org_id := 'org_' || COALESCE(NULLIF(REGEXP_REPLACE(LOWER(LEFT(TRIM(p_name), 24)), '[^a-z0-9]+', '_', 'g'), ''), 'org') || '_' || v_suffix;
 
   INSERT INTO public.organizations (id, name, category, city, address, owner_id, active_counters, is_active)
-  VALUES (v_org_id, TRIM(p_name), p_category, TRIM(p_city), TRIM(p_address), v_uid, 2, true);
+  VALUES (v_org_id, TRIM(p_name), p_category, TRIM(p_city), TRIM(p_address), v_uid, 1, true);
 
   INSERT INTO public.branches (id, org_id, name, city, address, is_active)
   VALUES (v_branch_id, v_org_id, 'Main Service Desk', TRIM(p_city), TRIM(p_address), true);
 
   INSERT INTO public.services (id, org_id, branch_id, name, category, prefix, avg_duration_min, active_counters, is_active)
-  VALUES (v_service_id, v_org_id, v_branch_id, 'General Service Queue', p_category, 'QL', 7, 2, true);
+  VALUES (v_service_id, v_org_id, v_branch_id, 'General Service Queue', p_category, 'QL', 7, 1, true);
 
   INSERT INTO public.queues (id, org_id, branch_id, service_id, service_name, current_serving_number, next_ticket_number, waiting_count, active_counters, avg_duration_min)
-  VALUES (v_queue_id, v_org_id, v_branch_id, v_service_id, 'General Service Queue', 100, 101, 0, 2, 7);
+  VALUES (v_queue_id, v_org_id, v_branch_id, v_service_id, 'General Service Queue', 100, 101, 0, 1, 7);
 
   INSERT INTO public.counters (id, org_id, branch_id, name, service_id, staff_uid, staff_name, status)
   VALUES (v_counter_id, v_org_id, v_branch_id, 'Counter 1', v_service_id, v_uid, COALESCE(v_owner_name, 'Admin'), 'Online');
@@ -731,11 +771,243 @@ BEGIN
   INSERT INTO public.staff_members (uid, org_id, branch_id, display_name, counter_id, service_id, active, served_count, avg_service_min)
   VALUES (v_uid, v_org_id, v_branch_id, COALESCE(v_owner_name, 'Admin'), v_counter_id, v_service_id, true, 0, 7.0);
 
+  UPDATE public.profiles
+  SET org_id = v_org_id,
+      branch_id = v_branch_id,
+      assigned_counter_id = v_counter_id,
+      assigned_service_id = v_service_id,
+      role = CASE WHEN role = 'customer' THEN 'org_admin' ELSE role END,
+      updated_at = now()
+  WHERE id = v_uid;
+
   RETURN v_org_id;
 END;
 $$;
 
--- 6. Enable Row Level Security (RLS) & Policies
+CREATE OR REPLACE FUNCTION public.create_service_tx(
+  p_org_id text,
+  p_name text,
+  p_category text,
+  p_prefix text,
+  p_avg_duration_min integer DEFAULT 7,
+  p_active_counters integer DEFAULT 1
+)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_branch_id text;
+  v_suffix text := SUBSTR(ENCODE(gen_random_bytes(3), 'hex'), 1, 6);
+  v_svc_id text := 'svc_' || v_suffix;
+  v_q_id text := 'q_' || v_suffix;
+  v_cnt_id text := 'cnt_' || v_suffix;
+  v_clean_prefix text := UPPER(LEFT(REGEXP_REPLACE(TRIM(p_prefix), '[^a-zA-Z0-9]', '', 'g'), 6));
+BEGIN
+  IF v_uid IS NULL OR (NOT public.is_org_owner(p_org_id) AND NOT public.is_platform_admin()) THEN
+    RAISE EXCEPTION 'Only organization owners or platform administrators may add services.';
+  END IF;
+
+  IF char_length(v_clean_prefix) < 1 THEN
+    v_clean_prefix := 'QL';
+  END IF;
+
+  SELECT id INTO v_branch_id FROM public.branches WHERE org_id = p_org_id AND is_active = true LIMIT 1;
+  IF v_branch_id IS NULL THEN
+    RAISE EXCEPTION 'No active branch found for organization.';
+  END IF;
+
+  INSERT INTO public.services (id, org_id, branch_id, name, category, prefix, avg_duration_min, active_counters, is_active)
+  VALUES (v_svc_id, p_org_id, v_branch_id, TRIM(p_name), TRIM(p_category), v_clean_prefix, GREATEST(1, LEAST(240, p_avg_duration_min)), GREATEST(1, LEAST(50, p_active_counters)), true);
+
+  INSERT INTO public.queues (id, org_id, branch_id, service_id, service_name, current_serving_number, next_ticket_number, waiting_count, active_counters, avg_duration_min)
+  VALUES (v_q_id, p_org_id, v_branch_id, v_svc_id, TRIM(p_name), 100, 101, 0, GREATEST(1, LEAST(50, p_active_counters)), GREATEST(1, LEAST(240, p_avg_duration_min)));
+
+  INSERT INTO public.counters (id, org_id, branch_id, name, service_id, status)
+  VALUES (v_cnt_id, p_org_id, v_branch_id, v_clean_prefix || ' Counter 1', v_svc_id, 'Online');
+
+  UPDATE public.organizations
+  SET active_counters = (SELECT COUNT(*) FROM public.counters WHERE org_id = p_org_id AND status <> 'Offline'),
+      updated_at = now()
+  WHERE id = p_org_id;
+
+  RETURN v_svc_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.assign_staff_by_email_tx(
+  p_org_id text,
+  p_email text,
+  p_counter_id text DEFAULT NULL,
+  p_service_id text DEFAULT NULL
+)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_target_uid uuid;
+  v_target_name text;
+  v_branch_id text;
+  v_counter_id text;
+  v_service_id text;
+BEGIN
+  IF v_uid IS NULL OR (NOT public.is_org_owner(p_org_id) AND NOT public.is_platform_admin()) THEN
+    RAISE EXCEPTION 'Only organization owners or platform administrators may assign staff.';
+  END IF;
+
+  PERFORM set_config('queueless.internal_rpc', 'on', true);
+
+  SELECT user_id INTO v_target_uid
+  FROM public.user_private_info
+  WHERE LOWER(email) = LOWER(TRIM(p_email))
+  LIMIT 1;
+
+  IF v_target_uid IS NULL THEN
+    RAISE EXCEPTION 'No registered QUEUELESS account found with email %. Ask the staff member to sign up first.', TRIM(p_email);
+  END IF;
+
+  SELECT display_name INTO v_target_name FROM public.profiles WHERE id = v_target_uid;
+  SELECT id INTO v_branch_id FROM public.branches WHERE org_id = p_org_id LIMIT 1;
+
+  IF p_service_id IS NOT NULL AND p_service_id <> '' THEN
+    v_service_id := p_service_id;
+  ELSE
+    SELECT id INTO v_service_id FROM public.services WHERE org_id = p_org_id LIMIT 1;
+  END IF;
+
+  IF p_counter_id IS NOT NULL AND p_counter_id <> '' THEN
+    v_counter_id := p_counter_id;
+  ELSE
+    SELECT id INTO v_counter_id FROM public.counters WHERE org_id = p_org_id LIMIT 1;
+  END IF;
+
+  INSERT INTO public.staff_members (uid, org_id, branch_id, display_name, counter_id, service_id, active, served_count, avg_service_min)
+  VALUES (v_target_uid, p_org_id, v_branch_id, COALESCE(v_target_name, 'Staff Member'), COALESCE(v_counter_id, 'cnt_1'), COALESCE(v_service_id, 'svc_1'), true, 0, 6.0)
+  ON CONFLICT (org_id, uid) DO UPDATE
+  SET counter_id = EXCLUDED.counter_id,
+      service_id = EXCLUDED.service_id,
+      active = true,
+      updated_at = now();
+
+  IF v_counter_id IS NOT NULL THEN
+    UPDATE public.counters
+    SET staff_uid = v_target_uid,
+        staff_name = COALESCE(v_target_name, 'Staff Member'),
+        updated_at = now()
+    WHERE id = v_counter_id AND org_id = p_org_id;
+  END IF;
+
+  UPDATE public.profiles
+  SET org_id = p_org_id,
+      branch_id = v_branch_id,
+      assigned_counter_id = v_counter_id,
+      assigned_service_id = v_service_id,
+      role = CASE WHEN role = 'customer' THEN 'staff' ELSE role END,
+      updated_at = now()
+  WHERE id = v_target_uid;
+
+  RETURN v_target_uid;
+END;
+$$;
+
+-- Safe Public Aggregate Read-Only Snapshot for Landing Page (Zero PII exposed)
+CREATE OR REPLACE FUNCTION public.get_public_landing_snapshot()
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_org_count integer;
+  v_queue_count integer;
+  v_waiting_count integer;
+  v_completed_count integer;
+  v_events_count integer;
+  v_online_counters integer;
+  v_total_counters integer;
+  v_avg_wait numeric;
+  v_orgs jsonb;
+  v_services jsonb;
+  v_hourly jsonb;
+BEGIN
+  SELECT COUNT(*) INTO v_org_count FROM public.organizations WHERE is_active = true;
+  SELECT COUNT(*), COALESCE(SUM(waiting_count), 0)
+  INTO v_queue_count, v_waiting_count
+  FROM public.queues;
+
+  SELECT COUNT(*) INTO v_events_count FROM public.service_events;
+  SELECT COUNT(*) INTO v_completed_count FROM public.service_events WHERE event_type = 'Completed';
+  SELECT COUNT(*) FILTER (WHERE status <> 'Offline'), COUNT(*)
+  INTO v_online_counters, v_total_counters
+  FROM public.counters;
+
+  SELECT COALESCE(ROUND(AVG(estimated_wait_min)::numeric, 1), 0)
+  INTO v_avg_wait
+  FROM public.queue_tokens
+  WHERE status = 'Waiting';
+
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'id', o.id,
+    'name', o.name,
+    'category', o.category,
+    'city', o.city,
+    'activeCounters', o.active_counters
+  ) ORDER BY o.created_at DESC), '[]'::jsonb)
+  INTO v_orgs
+  FROM (SELECT * FROM public.organizations WHERE is_active = true ORDER BY created_at DESC LIMIT 6) o;
+
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'id', q.id,
+    'orgId', q.org_id,
+    'serviceName', q.service_name,
+    'waitingCount', q.waiting_count,
+    'activeCounters', q.active_counters,
+    'avgDurationMin', q.avg_duration_min,
+    'currentServingNumber', q.current_serving_number
+  ) ORDER BY q.waiting_count DESC), '[]'::jsonb)
+  INTO v_services
+  FROM (SELECT * FROM public.queues ORDER BY waiting_count DESC LIMIT 6) q;
+
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'hour', h.hr,
+    'arrivals', h.cnt,
+    'wait', h.avg_w
+  ) ORDER BY h.hr), '[]'::jsonb)
+  INTO v_hourly
+  FROM (
+    SELECT TO_CHAR(DATE_TRUNC('hour', created_at), 'HH24') || 'h' AS hr,
+           COUNT(*)::integer AS cnt,
+           COALESCE(ROUND(AVG(wait_duration_min)::numeric, 1), 0) AS avg_w
+    FROM public.service_events
+    WHERE created_at >= now() - interval '24 hours'
+    GROUP BY 1
+    ORDER BY 1
+    LIMIT 12
+  ) h;
+
+  RETURN jsonb_build_object(
+    'orgCount', v_org_count,
+    'queueCount', v_queue_count,
+    'waitingCount', v_waiting_count,
+    'completedCount', v_completed_count,
+    'eventsCount', v_events_count,
+    'onlineCounters', v_online_counters,
+    'totalCounters', v_total_counters,
+    'avgWaitMin', v_avg_wait,
+    'organizations', v_orgs,
+    'queues', v_services,
+    'hourlyEvents', v_hourly
+  );
+END;
+$$;
+
+-- 6. Enable Row Level Security (RLS) & Policies (Idempotent)
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_private_info ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.organizations ENABLE ROW LEVEL SECURITY;
@@ -749,73 +1021,111 @@ ALTER TABLE public.service_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.prediction_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.analytics_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.contact_inquiries ENABLE ROW LEVEL SECURITY;
 
 -- Profiles
+DROP POLICY IF EXISTS "profiles_select_own_or_admin" ON public.profiles;
 CREATE POLICY "profiles_select_own_or_admin" ON public.profiles
   FOR SELECT USING (auth.uid() = id OR public.is_platform_admin());
+
+DROP POLICY IF EXISTS "profiles_update_own_or_admin" ON public.profiles;
 CREATE POLICY "profiles_update_own_or_admin" ON public.profiles
   FOR UPDATE USING (auth.uid() = id OR public.is_platform_admin())
   WITH CHECK (auth.uid() = id OR public.is_platform_admin());
 
 -- Private PII Info (Strict owner or platform_admin only)
+DROP POLICY IF EXISTS "pii_select_own_or_admin" ON public.user_private_info;
 CREATE POLICY "pii_select_own_or_admin" ON public.user_private_info
   FOR SELECT USING (auth.uid() = user_id OR public.is_platform_admin());
+
+DROP POLICY IF EXISTS "pii_update_own_or_admin" ON public.user_private_info;
 CREATE POLICY "pii_update_own_or_admin" ON public.user_private_info
   FOR UPDATE USING (auth.uid() = user_id OR public.is_platform_admin())
   WITH CHECK (auth.uid() = user_id OR public.is_platform_admin());
 
 -- Organizations
+DROP POLICY IF EXISTS "orgs_select_active_or_member" ON public.organizations;
 CREATE POLICY "orgs_select_active_or_member" ON public.organizations
   FOR SELECT USING (auth.uid() IS NOT NULL AND (is_active = true OR public.is_org_member(id)));
+
+DROP POLICY IF EXISTS "orgs_insert_owner" ON public.organizations;
 CREATE POLICY "orgs_insert_owner" ON public.organizations
   FOR INSERT WITH CHECK (auth.uid() = owner_id);
+
+DROP POLICY IF EXISTS "orgs_update_owner_or_admin" ON public.organizations;
 CREATE POLICY "orgs_update_owner_or_admin" ON public.organizations
   FOR UPDATE USING (public.is_org_owner(id) OR public.is_platform_admin())
   WITH CHECK (public.is_org_owner(id) OR public.is_platform_admin());
 
+DROP POLICY IF EXISTS "orgs_delete_owner_or_admin" ON public.organizations;
+CREATE POLICY "orgs_delete_owner_or_admin" ON public.organizations
+  FOR DELETE USING (public.is_org_owner(id) OR public.is_platform_admin());
+
 -- Branches
+DROP POLICY IF EXISTS "branches_select_active_or_member" ON public.branches;
 CREATE POLICY "branches_select_active_or_member" ON public.branches
   FOR SELECT USING (auth.uid() IS NOT NULL AND (is_active = true OR public.is_org_member(org_id)));
+
+DROP POLICY IF EXISTS "branches_manage_owner_or_admin" ON public.branches;
 CREATE POLICY "branches_manage_owner_or_admin" ON public.branches
   FOR ALL USING (public.is_org_owner(org_id) OR public.is_platform_admin())
   WITH CHECK (public.is_org_owner(org_id) OR public.is_platform_admin());
 
 -- Services
+DROP POLICY IF EXISTS "services_select_active_or_member" ON public.services;
 CREATE POLICY "services_select_active_or_member" ON public.services
   FOR SELECT USING (auth.uid() IS NOT NULL AND (is_active = true OR public.is_org_member(org_id)));
+
+DROP POLICY IF EXISTS "services_manage_owner_or_admin" ON public.services;
 CREATE POLICY "services_manage_owner_or_admin" ON public.services
   FOR ALL USING (public.is_org_owner(org_id) OR public.is_platform_admin())
   WITH CHECK (public.is_org_owner(org_id) OR public.is_platform_admin());
 
 -- Counters (Org Members only)
+DROP POLICY IF EXISTS "counters_select_org_member" ON public.counters;
 CREATE POLICY "counters_select_org_member" ON public.counters
   FOR SELECT USING (public.is_org_member(org_id));
+
+DROP POLICY IF EXISTS "counters_update_org_member" ON public.counters;
 CREATE POLICY "counters_update_org_member" ON public.counters
   FOR UPDATE USING (public.is_org_member(org_id))
   WITH CHECK (public.is_org_member(org_id));
+
+DROP POLICY IF EXISTS "counters_insert_delete_owner" ON public.counters;
 CREATE POLICY "counters_insert_delete_owner" ON public.counters
   FOR ALL USING (public.is_org_owner(org_id) OR public.is_platform_admin())
   WITH CHECK (public.is_org_owner(org_id) OR public.is_platform_admin());
 
 -- Staff Members
+DROP POLICY IF EXISTS "staff_select_org_member" ON public.staff_members;
 CREATE POLICY "staff_select_org_member" ON public.staff_members
   FOR SELECT USING (public.is_org_member(org_id));
+
+DROP POLICY IF EXISTS "staff_manage_owner_or_admin" ON public.staff_members;
 CREATE POLICY "staff_manage_owner_or_admin" ON public.staff_members
   FOR ALL USING (public.is_org_owner(org_id) OR public.is_platform_admin())
   WITH CHECK (public.is_org_owner(org_id) OR public.is_platform_admin());
 
 -- Queues
+DROP POLICY IF EXISTS "queues_select_signed_in" ON public.queues;
 CREATE POLICY "queues_select_signed_in" ON public.queues
   FOR SELECT USING (auth.uid() IS NOT NULL);
+
+DROP POLICY IF EXISTS "queues_manage_owner_or_admin" ON public.queues;
 CREATE POLICY "queues_manage_owner_or_admin" ON public.queues
   FOR ALL USING (public.is_org_owner(org_id) OR public.is_platform_admin())
   WITH CHECK (public.is_org_owner(org_id) OR public.is_platform_admin());
 
 -- Queue Tokens
+DROP POLICY IF EXISTS "tokens_select_owner_or_org_member" ON public.queue_tokens;
 CREATE POLICY "tokens_select_owner_or_org_member" ON public.queue_tokens
   FOR SELECT USING (auth.uid() = customer_uid OR public.is_org_member(org_id));
+
+DROP POLICY IF EXISTS "tokens_insert_customer" ON public.queue_tokens;
 CREATE POLICY "tokens_insert_customer" ON public.queue_tokens
   FOR INSERT WITH CHECK (auth.uid() = customer_uid AND status = 'Waiting');
+
+DROP POLICY IF EXISTS "tokens_update_org_member_or_customer_cancel" ON public.queue_tokens;
 CREATE POLICY "tokens_update_org_member_or_customer_cancel" ON public.queue_tokens
   FOR UPDATE USING (
     public.is_platform_admin()
@@ -830,32 +1140,87 @@ CREATE POLICY "tokens_update_org_member_or_customer_cancel" ON public.queue_toke
     OR (auth.uid() = customer_uid AND status = 'Cancelled')
   );
 
+DROP POLICY IF EXISTS "tokens_delete_owner_or_admin" ON public.queue_tokens;
+CREATE POLICY "tokens_delete_owner_or_admin" ON public.queue_tokens
+  FOR DELETE USING (
+    (auth.uid() = customer_uid AND status IN ('Completed', 'Cancelled', 'Skipped'))
+    OR public.is_org_owner(org_id)
+    OR public.is_platform_admin()
+  );
+
 -- Service Events (Immutable log readable by org members)
+DROP POLICY IF EXISTS "events_select_org_member" ON public.service_events;
 CREATE POLICY "events_select_org_member" ON public.service_events
   FOR SELECT USING (public.is_org_member(org_id));
+
+DROP POLICY IF EXISTS "events_insert_org_member" ON public.service_events;
 CREATE POLICY "events_insert_org_member" ON public.service_events
   FOR INSERT WITH CHECK (public.is_org_member(org_id));
 
 -- Notifications
+DROP POLICY IF EXISTS "notifications_select_own" ON public.notifications;
 CREATE POLICY "notifications_select_own" ON public.notifications
   FOR SELECT USING (auth.uid() = user_id OR public.is_platform_admin());
+
+DROP POLICY IF EXISTS "notifications_update_read_own" ON public.notifications;
 CREATE POLICY "notifications_update_read_own" ON public.notifications
   FOR UPDATE USING (auth.uid() = user_id)
   WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "notifications_insert_own" ON public.notifications;
 CREATE POLICY "notifications_insert_own" ON public.notifications
   FOR INSERT WITH CHECK (auth.uid() = user_id OR public.is_platform_admin());
 
+DROP POLICY IF EXISTS "notifications_delete_own" ON public.notifications;
+CREATE POLICY "notifications_delete_own" ON public.notifications
+  FOR DELETE USING (auth.uid() = user_id OR public.is_platform_admin());
+
 -- Prediction Records & Analytics
+DROP POLICY IF EXISTS "predictions_select_org_member" ON public.prediction_records;
 CREATE POLICY "predictions_select_org_member" ON public.prediction_records
   FOR SELECT USING (public.is_org_member(org_id));
+
+DROP POLICY IF EXISTS "predictions_insert_org_member" ON public.prediction_records;
 CREATE POLICY "predictions_insert_org_member" ON public.prediction_records
   FOR INSERT WITH CHECK (public.is_org_member(org_id));
 
+DROP POLICY IF EXISTS "analytics_select_org_member" ON public.analytics_snapshots;
 CREATE POLICY "analytics_select_org_member" ON public.analytics_snapshots
   FOR SELECT USING (public.is_org_member(org_id));
+
+DROP POLICY IF EXISTS "analytics_manage_org_member" ON public.analytics_snapshots;
 CREATE POLICY "analytics_manage_org_member" ON public.analytics_snapshots
   FOR ALL USING (public.is_org_member(org_id))
   WITH CHECK (public.is_org_member(org_id));
+
+-- Contact Inquiries (Anyone can submit valid inquiry; only platform_admin can read/manage)
+DROP POLICY IF EXISTS "contact_inquiries_insert_public" ON public.contact_inquiries;
+CREATE POLICY "contact_inquiries_insert_public" ON public.contact_inquiries
+  FOR INSERT TO anon, authenticated
+  WITH CHECK (
+    char_length(TRIM(email)) BETWEEN 5 AND 200
+    AND POSITION('@' IN email) > 1
+    AND char_length(TRIM(message)) BETWEEN 5 AND 2000
+    AND status = 'new'
+  );
+
+DROP POLICY IF EXISTS "contact_inquiries_admin_select" ON public.contact_inquiries;
+CREATE POLICY "contact_inquiries_admin_select" ON public.contact_inquiries
+  FOR SELECT USING (public.is_platform_admin());
+
+DROP POLICY IF EXISTS "contact_inquiries_admin_manage" ON public.contact_inquiries;
+CREATE POLICY "contact_inquiries_admin_manage" ON public.contact_inquiries
+  FOR ALL USING (public.is_platform_admin())
+  WITH CHECK (public.is_platform_admin());
+
+-- 7. Grants & Realtime Publication
+GRANT EXECUTE ON FUNCTION public.get_public_landing_snapshot() TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.join_queue_tx(text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.call_next_token_tx(text, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.update_token_status_tx(text, text, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.create_organization_tx(text, text, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.create_service_tx(text, text, text, text, integer, integer) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.assign_staff_by_email_tx(text, text, text, text) TO authenticated;
 
 DO $$
 DECLARE
@@ -865,76 +1230,29 @@ BEGIN
     CREATE PUBLICATION supabase_realtime;
   END IF;
 
-  FOREACH tbl IN ARRAY ARRAY[
-    'organizations',
-    'queues',
-    'queue_tokens',
-    'counters',
-    'staff_members',
-    'service_events',
-    'notifications',
-    'prediction_records'
-  ]
-  LOOP
-    IF NOT EXISTS (
-      SELECT 1
-      FROM pg_publication_tables
-      WHERE pubname = 'supabase_realtime'
-        AND schemaname = 'public'
-        AND tablename = tbl
-    ) THEN
-      EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
-    END IF;
-  END LOOP;
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime' AND puballtables = false) THEN
+    FOREACH tbl IN ARRAY ARRAY[
+      'organizations',
+      'branches',
+      'services',
+      'queues',
+      'queue_tokens',
+      'counters',
+      'staff_members',
+      'service_events',
+      'notifications',
+      'prediction_records'
+    ]
+    LOOP
+      IF NOT EXISTS (
+        SELECT 1
+        FROM pg_publication_tables
+        WHERE pubname = 'supabase_realtime'
+          AND schemaname = 'public'
+          AND tablename = tbl
+      ) THEN
+        EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', tbl);
+      END IF;
+    END LOOP;
+  END IF;
 END $$;
-
--- 8. Optional Demo Organization Seeder RPC (explicitly triggered by user in empty workspace)
-CREATE OR REPLACE FUNCTION public.seed_sample_org_tx()
-RETURNS text
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-DECLARE
-  v_uid uuid := auth.uid();
-  v_owner_name text;
-  v_org_id text := 'org_meridian_health';
-BEGIN
-  IF v_uid IS NULL THEN
-    RAISE EXCEPTION 'Authentication required.';
-  END IF;
-
-  IF EXISTS (SELECT 1 FROM public.organizations WHERE id = v_org_id) THEN
-    RETURN v_org_id;
-  END IF;
-
-  SELECT display_name INTO v_owner_name FROM public.profiles WHERE id = v_uid;
-
-  INSERT INTO public.organizations (id, name, category, city, address, owner_id, active_counters, is_active)
-  VALUES (v_org_id, 'Meridian General Hospital', 'Healthcare', 'San Francisco', '450 Sutter Medical Plaza, Suite 100', v_uid, 4, true);
-
-  INSERT INTO public.branches (id, org_id, name, city, address, is_active)
-  VALUES ('br_meridian_main', v_org_id, 'Main Outpatient Wing', 'San Francisco', '450 Sutter Medical Plaza, Floor 1', true);
-
-  INSERT INTO public.services (id, org_id, branch_id, name, category, prefix, avg_duration_min, active_counters, is_active)
-  VALUES
-    ('svc_outpatient_triage', v_org_id, 'br_meridian_main', 'Outpatient Consultation', 'General Medicine', 'MED', 8, 2, true),
-    ('svc_pharmacy_pickup', v_org_id, 'br_meridian_main', 'Prescription Pharmacy Pickup', 'Pharmacy', 'RX', 4, 2, true);
-
-  INSERT INTO public.queues (id, org_id, branch_id, service_id, service_name, current_serving_number, next_ticket_number, waiting_count, active_counters, avg_duration_min)
-  VALUES
-    ('q_med_outpatient', v_org_id, 'br_meridian_main', 'svc_outpatient_triage', 'Outpatient Consultation', 100, 101, 0, 2, 8),
-    ('q_med_pharmacy', v_org_id, 'br_meridian_main', 'svc_pharmacy_pickup', 'Prescription Pharmacy Pickup', 200, 201, 0, 2, 4);
-
-  INSERT INTO public.counters (id, org_id, branch_id, name, service_id, staff_uid, staff_name, status)
-  VALUES
-    ('cnt_med_1', v_org_id, 'br_meridian_main', 'Counter A1', 'svc_outpatient_triage', v_uid, COALESCE(v_owner_name, 'Org Admin'), 'Online'),
-    ('cnt_rx_1', v_org_id, 'br_meridian_main', 'Pharmacy Window 1', 'svc_pharmacy_pickup', v_uid, COALESCE(v_owner_name, 'Org Admin'), 'Online');
-
-  INSERT INTO public.staff_members (uid, org_id, branch_id, display_name, counter_id, service_id, active, served_count, avg_service_min)
-  VALUES (v_uid, v_org_id, 'br_meridian_main', COALESCE(v_owner_name, 'Org Admin'), 'cnt_med_1', 'svc_outpatient_triage', true, 0, 8.0);
-
-  RETURN v_org_id;
-END;
-$$;
-

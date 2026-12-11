@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Building2,
   Check,
@@ -7,13 +8,12 @@ import {
   LogOut,
   Menu,
   Moon,
-  RefreshCw,
   Sun,
-  UserCheck,
+  Trash2,
   X,
 } from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
-import { DemoAccountKey, useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/AuthContext';
 import { useQueueData } from '../context/QueueDataContext';
 import { useTheme } from '../context/ThemeContext';
 
@@ -45,18 +45,20 @@ export function DashboardLayout({
   onExitToHome,
   children,
 }: DashboardLayoutProps) {
-  const { user, signInDemo, signOut } = useAuth();
+  const { user, signOut } = useAuth();
   const {
-    dataMode,
+    schemaMissing,
     organizations,
     branches,
     activeOrgId,
     setActiveOrgId,
     notifications,
     markAllNotificationsRead,
-    resetDemoSandbox,
+    deleteNotification,
     actionError,
+    actionNotice,
     clearActionError,
+    clearActionNotice,
   } = useQueueData();
   const { theme, toggleTheme } = useTheme();
 
@@ -87,9 +89,7 @@ export function DashboardLayout({
     return () => clearInterval(timer);
   }, []);
 
-  const userNotifications = notifications.filter(
-    (n) => !user || n.userId === user.uid || dataMode === 'demo_sandbox'
-  );
+  const userNotifications = notifications.filter((n) => !user || n.userId === user.uid);
   const unreadCount = userNotifications.filter((n) => !n.read).length;
   const orgBranches = branches.filter((b) => b.orgId === activeOrgId);
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
@@ -100,13 +100,9 @@ export function DashboardLayout({
     }
   }, [orgBranches, selectedBranchId]);
 
-  const handleSwitchDemoRole = (roleKey: DemoAccountKey) => {
-    signInDemo(roleKey);
-  };
-
   return (
     <div className="min-h-screen flex bg-[#F5F7FA] dark:bg-[#0B1220] text-[#0F172A] dark:text-[#F4F8FC]">
-      {/* Desktop Sidebar (Deep Navy #101B2A across both themes per Reference Image 1 & 2) */}
+      {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#101B2A] border-r border-[#26394D] text-[#F4F8FC] z-30">
         <div className="h-16 px-5 flex items-center justify-between border-b border-[#26394D]">
           <button type="button" onClick={onExitToHome} className="text-left focus:outline-none">
@@ -117,7 +113,7 @@ export function DashboardLayout({
         <div className="px-4 py-3 border-b border-[#26394D]/80">
           <div className="text-[11px] font-medium text-[#9BAEC2] flex items-center gap-1.5">
             <Database className="w-3.5 h-3.5 text-[#00C9E8]" />
-            <span>{dataMode === 'supabase' ? 'Live Supabase Postgres' : 'Demo Sandbox Mode'}</span>
+            <span>Supabase PostgreSQL Live</span>
           </div>
         </div>
 
@@ -151,32 +147,6 @@ export function DashboardLayout({
         </nav>
 
         <div className="p-4 border-t border-[#26394D] space-y-3">
-          {user?.authMode === 'demo' && (
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-medium text-[#9BAEC2] flex items-center gap-1.5">
-                <UserCheck className="w-3.5 h-3.5 text-[#36D6B0]" />
-                <span>Demo Role Switcher</span>
-              </div>
-              <select
-                aria-label="Switch demo role"
-                value={user.role}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === 'customer') handleSwitchDemoRole('customer');
-                  else if (val === 'org_admin') handleSwitchDemoRole('org_admin');
-                  else if (val === 'staff') handleSwitchDemoRole('staff');
-                  else handleSwitchDemoRole('platform_admin');
-                }}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B1220] border border-[#26394D] text-xs text-[#F4F8FC]"
-              >
-                <option value="customer">Customer View</option>
-                <option value="org_admin">Org Admin Console</option>
-                <option value="staff">Staff Counter</option>
-                <option value="platform_admin">Platform Admin</option>
-              </select>
-            </div>
-          )}
-
           <button
             type="button"
             onClick={async () => {
@@ -194,10 +164,7 @@ export function DashboardLayout({
       {/* Mobile Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-black/60"
-            onClick={() => setMobileNavOpen(false)}
-          />
+          <div className="fixed inset-0 bg-black/60" onClick={() => setMobileNavOpen(false)} />
           <aside className="relative w-72 max-w-[85vw] bg-[#101B2A] border-r border-[#26394D] text-[#F4F8FC] flex flex-col z-10">
             <div className="h-16 px-4 flex items-center justify-between border-b border-[#26394D]">
               <BrandLogo lightText size="sm" />
@@ -239,27 +206,7 @@ export function DashboardLayout({
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-[#26394D] space-y-3">
-              {user?.authMode === 'demo' && (
-                <select
-                  aria-label="Switch demo role mobile"
-                  value={user.role}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val === 'customer') handleSwitchDemoRole('customer');
-                    else if (val === 'org_admin') handleSwitchDemoRole('org_admin');
-                    else if (val === 'staff') handleSwitchDemoRole('staff');
-                    else handleSwitchDemoRole('platform_admin');
-                    setMobileNavOpen(false);
-                  }}
-                  className="w-full px-2.5 py-2 rounded-lg bg-[#0B1220] border border-[#26394D] text-xs text-[#F4F8FC]"
-                >
-                  <option value="customer">Customer View</option>
-                  <option value="org_admin">Org Admin Console</option>
-                  <option value="staff">Staff Counter</option>
-                  <option value="platform_admin">Platform Admin</option>
-                </select>
-              )}
+            <div className="p-4 border-t border-[#26394D]">
               <button
                 type="button"
                 onClick={async () => {
@@ -290,9 +237,7 @@ export function DashboardLayout({
               <Menu className="w-5 h-5" />
             </button>
             <div className="min-w-0">
-              <h1 className="font-display text-base sm:text-lg font-semibold truncate">
-                {title}
-              </h1>
+              <h1 className="font-display text-base sm:text-lg font-semibold truncate">{title}</h1>
               <p className="text-xs text-[#475569] dark:text-[#9BAEC2] truncate hidden sm:block">
                 {subtitle}
               </p>
@@ -338,17 +283,6 @@ export function DashboardLayout({
               {clockText}
             </span>
 
-            {dataMode === 'demo_sandbox' && (
-              <button
-                type="button"
-                title="Reset Demo Sandbox"
-                onClick={resetDemoSandbox}
-                className="p-2 rounded-lg border border-[#DCE4EE] dark:border-[#26394D] hover:border-[#00C9E8]/60 text-[#475569] dark:text-[#9BAEC2] hover:text-[#00C9E8] transition-colors"
-              >
-                <RefreshCw className="w-4 h-4" />
-              </button>
-            )}
-
             <button
               type="button"
               aria-label="Toggle color theme"
@@ -379,9 +313,7 @@ export function DashboardLayout({
                     <span className="text-sm font-semibold">Notifications</span>
                     <button
                       type="button"
-                      onClick={() => {
-                        markAllNotificationsRead();
-                      }}
+                      onClick={() => markAllNotificationsRead()}
                       className="inline-flex items-center gap-1 text-xs text-[#007BFF] dark:text-[#00C9E8] hover:underline"
                     >
                       <Check className="w-3.5 h-3.5" />
@@ -394,19 +326,29 @@ export function DashboardLayout({
                         No notifications yet.
                       </div>
                     ) : (
-                      userNotifications.slice(0, 8).map((n) => (
-                        <div key={n.id} className="py-2.5 text-xs">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold">{n.title}</span>
-                            {!n.read && (
-                              <span className="text-[10px] font-medium text-[#007BFF] dark:text-[#00C9E8]">
-                                New
-                              </span>
-                            )}
+                      userNotifications.slice(0, 10).map((n) => (
+                        <div key={n.id} className="py-2.5 text-xs flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold truncate">{n.title}</span>
+                              {!n.read && (
+                                <span className="text-[10px] font-medium text-[#007BFF] dark:text-[#00C9E8]">
+                                  New
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[#475569] dark:text-[#9BAEC2] mt-0.5 leading-relaxed">
+                              {n.message}
+                            </p>
                           </div>
-                          <p className="text-[#475569] dark:text-[#9BAEC2] mt-0.5 leading-relaxed">
-                            {n.message}
-                          </p>
+                          <button
+                            type="button"
+                            aria-label="Delete notification"
+                            onClick={() => deleteNotification(n.id)}
+                            className="p-1 text-[#9BAEC2] hover:text-rose-400 shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       ))
                     )}
@@ -422,17 +364,37 @@ export function DashboardLayout({
               <div className="text-xs leading-tight max-w-[120px]">
                 <div className="font-semibold truncate">{user?.displayName || 'Guest'}</div>
                 <div className="text-[11px] text-[#475569] dark:text-[#9BAEC2] capitalize truncate">
-                  {user?.role.replace('_', ' ') || 'visitor'}
+                  {user?.role.replace('_', ' ') || 'member'}
                 </div>
               </div>
             </div>
           </div>
         </header>
 
+        {schemaMissing && (
+          <div className="mx-4 sm:mx-6 mt-4 rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 flex items-start gap-3 text-xs text-amber-600 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              Supabase database tables are not provisioned yet. Run{' '}
+              <code className="font-mono-tabular font-semibold">supabase/migrations/001_queueless_schema.sql</code>{' '}
+              in your Supabase Dashboard &rarr; SQL Editor, then refresh this page.
+            </div>
+          </div>
+        )}
+
         {actionError && (
           <div className="mx-4 sm:mx-6 mt-4 rounded-xl bg-rose-500/10 border border-rose-500/30 px-4 py-3 flex items-center justify-between gap-3 text-sm text-rose-500 dark:text-rose-300">
             <span>{actionError}</span>
             <button type="button" onClick={clearActionError} className="text-xs underline shrink-0">
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {actionNotice && (
+          <div className="mx-4 sm:mx-6 mt-4 rounded-xl bg-[#00C9E8]/10 border border-[#00C9E8]/30 px-4 py-3 flex items-center justify-between gap-3 text-sm text-[#007BFF] dark:text-[#00C9E8]">
+            <span>{actionNotice}</span>
+            <button type="button" onClick={clearActionNotice} className="text-xs underline shrink-0">
               Dismiss
             </button>
           </div>

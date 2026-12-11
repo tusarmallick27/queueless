@@ -1,15 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   Building2,
   Clock,
   History,
+  KeyRound,
   LayoutDashboard,
   MapPin,
   QrCode,
   Search,
   Settings,
   Ticket,
+  Trash2,
   User,
   XCircle,
 } from 'lucide-react';
@@ -32,9 +34,9 @@ const CATEGORIES: ('All' | OrganizationCategory)[] = [
 ];
 
 export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }) {
-  const { user, updateUserProfile } = useAuth();
+  const { user, updateUserProfile, changePassword } = useAuth();
   const {
-    dataMode,
+    schemaMissing,
     organizations,
     services,
     queues,
@@ -44,8 +46,9 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
     actionBusy,
     joinQueue,
     updateTokenStatus,
+    deleteHistoryToken,
     markAllNotificationsRead,
-    seedSupabaseSampleOrg,
+    deleteNotification,
   } = useQueueData();
   const { theme, setTheme } = useTheme();
 
@@ -56,6 +59,20 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
   const [profileName, setProfileName] = useState(user?.displayName || '');
   const [profilePhone, setProfilePhone] = useState(user?.phone || '');
   const [profileSaved, setProfileSaved] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSaved, setPasswordSaved] = useState(false);
+
+  useEffect(() => {
+    if (user) {
+      setProfileName(user.displayName || '');
+      setProfilePhone(user.phone || '');
+    }
+  }, [user?.uid, user?.displayName, user?.phone]);
 
   const myTokens = useMemo(
     () =>
@@ -119,9 +136,44 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    await updateUserProfile({ displayName: profileName, phone: profilePhone });
-    setProfileSaved(true);
-    setTimeout(() => setProfileSaved(false), 2500);
+    setProfileError(null);
+    setProfileSaved(false);
+    setProfileBusy(true);
+    try {
+      await updateUserProfile({ displayName: profileName, phone: profilePhone });
+      setProfileSaved(true);
+      setTimeout(() => setProfileSaved(false), 2500);
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Unable to update profile.');
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handlePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
+    setPasswordSaved(false);
+    if (newPassword.length < 8) {
+      setPasswordError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError('Passwords do not match.');
+      return;
+    }
+    setPasswordBusy(true);
+    try {
+      await changePassword(newPassword);
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordSaved(true);
+      setTimeout(() => setPasswordSaved(false), 3000);
+    } catch (err) {
+      setPasswordError(err instanceof Error ? err.message : 'Unable to update password.');
+    } finally {
+      setPasswordBusy(false);
+    }
   };
 
   return (
@@ -133,25 +185,14 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
       onSelectTab={setActiveTab}
       onExitToHome={onExitToHome}
     >
-      {/* Empty Supabase Onboarding Banner */}
-      {dataMode === 'supabase' && organizations.length === 0 && (
-        <div className="mb-6 rounded-2xl bg-white dark:bg-[#192638] border border-[#00C9E8]/40 p-6 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="font-display text-base font-semibold">
-              Your Supabase PostgreSQL workspace has no organizations yet
-            </h2>
-            <p className="text-xs text-[#475569] dark:text-[#9BAEC2] mt-1">
-              Seed a sample hospital organization to test live Supabase Realtime queue joins right away.
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={actionBusy}
-            onClick={seedSupabaseSampleOrg}
-            className="px-4 py-2 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold"
-          >
-            {actionBusy ? 'Creating...' : 'Seed Sample Organization'}
-          </button>
+      {!schemaMissing && organizations.length === 0 && (
+        <div className="mb-6 rounded-2xl bg-white dark:bg-[#192638] border border-[#00C9E8]/40 p-6">
+          <h2 className="font-display text-base font-semibold">
+            No service organizations are available yet
+          </h2>
+          <p className="text-xs text-[#475569] dark:text-[#9BAEC2] mt-1">
+            Register an Organization Admin account to publish active branches and service queues, or check back shortly.
+          </p>
         </div>
       )}
 
@@ -417,10 +458,7 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
                   <div className="divide-y divide-[#DCE4EE] dark:divide-[#26394D]">
                     {orgServices.map((svc) => {
                       const q = queues.find((item) => item.serviceId === svc.id);
-                      const waiting =
-                        dataMode === 'supabase'
-                          ? q?.waitingCount ?? 0
-                          : tokens.filter((t) => t.serviceId === svc.id && t.status === 'Waiting').length;
+                      const waiting = q?.waitingCount ?? 0;
                       const estWait = Math.max(
                         1,
                         Math.round(((waiting + 1) * svc.avgDurationMin) / Math.max(1, svc.activeCounters))
@@ -608,8 +646,18 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
                   <div className="text-sm font-semibold">{n.title}</div>
                   <p className="text-xs text-[#475569] dark:text-[#9BAEC2] mt-0.5">{n.message}</p>
                 </div>
-                <div className="text-[11px] font-mono-tabular text-[#475569] dark:text-[#9BAEC2] shrink-0">
-                  {new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                <div className="flex items-center gap-3 shrink-0">
+                  <div className="text-[11px] font-mono-tabular text-[#475569] dark:text-[#9BAEC2]">
+                    {new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Delete notification"
+                    onClick={() => deleteNotification(n.id)}
+                    className="p-1 text-[#9BAEC2] hover:text-rose-400"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
             ))}
@@ -634,6 +682,7 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
                 <th className="pb-3 font-medium">Service</th>
                 <th className="pb-3 font-medium">Date</th>
                 <th className="pb-3 font-medium">Status</th>
+                <th className="pb-3 font-medium text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#DCE4EE] dark:divide-[#26394D]/60">
@@ -648,11 +697,22 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
                   <td className="py-3">
                     <StatusBadge status={t.status} />
                   </td>
+                  <td className="py-3 text-right">
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() => deleteHistoryToken(t.id)}
+                      className="inline-flex items-center gap-1 text-xs text-rose-500 hover:underline font-medium disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete</span>
+                    </button>
+                  </td>
                 </tr>
               ))}
               {historyTokens.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="py-8 text-center text-[#475569] dark:text-[#9BAEC2]">
+                  <td colSpan={6} className="py-8 text-center text-[#475569] dark:text-[#9BAEC2]">
                     Completed and cancelled visits will appear here.
                   </td>
                 </tr>
@@ -664,50 +724,109 @@ export function CustomerDashboard({ onExitToHome }: { onExitToHome: () => void }
 
       {/* PROFILE */}
       {activeTab === 'profile' && (
-        <form
-          onSubmit={handleSaveProfile}
-          className="max-w-xl rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-6 space-y-4"
-        >
-          <h2 className="font-display text-base font-semibold">Profile Information</h2>
-          <div>
-            <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Full Name</label>
-            <input
-              type="text"
-              required
-              value={profileName}
-              onChange={(e) => setProfileName(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Email</label>
-            <input
-              type="email"
-              disabled
-              value={user?.email || ''}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#EDF1F7] dark:bg-[#111C2D] border border-[#DCE4EE] dark:border-[#26394D] text-sm opacity-75"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Phone Number</label>
-            <input
-              type="tel"
-              value={profilePhone}
-              onChange={(e) => setProfilePhone(e.target.value)}
-              placeholder="+1 (415) 555-0100"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
-            />
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="submit"
-              className="px-4 py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold"
-            >
-              Save Profile
-            </button>
-            {profileSaved && <span className="text-xs text-[#17A2A8] dark:text-[#36D6B0]">Saved</span>}
-          </div>
-        </form>
+        <div className="max-w-xl space-y-6">
+          <form
+            onSubmit={handleSaveProfile}
+            className="rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-6 space-y-4"
+          >
+            <h2 className="font-display text-base font-semibold">Profile Information</h2>
+            {profileError && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-400">
+                {profileError}
+              </div>
+            )}
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Full Name</label>
+              <input
+                type="text"
+                required
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Email</label>
+              <input
+                type="email"
+                disabled
+                value={user?.email || ''}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#EDF1F7] dark:bg-[#111C2D] border border-[#DCE4EE] dark:border-[#26394D] text-sm opacity-75"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Phone Number</label>
+              <input
+                type="tel"
+                value={profilePhone}
+                onChange={(e) => setProfilePhone(e.target.value)}
+                placeholder="+1 (415) 555-0100"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
+              />
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="submit"
+                disabled={profileBusy}
+                className="px-4 py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {profileBusy ? 'Saving...' : 'Save Profile'}
+              </button>
+              {profileSaved && <span className="text-xs text-[#17A2A8] dark:text-[#36D6B0]">Saved</span>}
+            </div>
+          </form>
+
+          <form
+            onSubmit={handlePasswordChange}
+            className="rounded-2xl bg-white dark:bg-[#192638] border border-[#DCE4EE] dark:border-[#26394D] p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[#00C9E8]" />
+              <h2 className="font-display text-base font-semibold">Change Password</h2>
+            </div>
+            {passwordError && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-400">
+                {passwordError}
+              </div>
+            )}
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">New Password</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Minimum 8 characters"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#475569] dark:text-[#9BAEC2] mb-1">Confirm New Password</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Re-enter new password"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1220] border border-[#DCE4EE] dark:border-[#26394D] text-sm"
+              />
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="submit"
+                disabled={passwordBusy}
+                className="px-4 py-2.5 rounded-xl bg-[#17A2A8] hover:bg-[#148B90] text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {passwordBusy ? 'Updating...' : 'Update Password'}
+              </button>
+              {passwordSaved && (
+                <span className="text-xs text-[#17A2A8] dark:text-[#36D6B0]">Password updated</span>
+              )}
+            </div>
+          </form>
+        </div>
       )}
 
       {/* SETTINGS */}

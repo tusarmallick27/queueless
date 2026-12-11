@@ -1,29 +1,43 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { createInitialDemoSandbox, DemoSandboxData } from '../data/demoSeed';
 import { predictQueueWaitTime } from '../prediction/engine';
 import { getSupabaseClient } from '../supabase/client';
 import {
+  assignStaffByEmailSupabaseTx,
   callNextTokenSupabaseTx,
+  createCounterSupabase,
   createOrganizationSupabaseTx,
+  createServiceSupabaseTx,
+  deleteCounterSupabase,
+  deleteCustomerHistoryTokenSupabase,
+  deleteNotificationSupabase,
+  deleteOrganizationSupabase,
+  deleteServiceSupabase,
   fetchCustomerTokens,
-  fetchOrganizations,
+  fetchDirectorySubcollections,
   fetchOrgOperations,
-  fetchOrgSubcollections,
   fetchOrgTokens,
+  fetchOrganizations,
+  fetchPublicLandingSnapshot,
   fetchUserNotifications,
+  isSchemaMissingError,
   joinQueueSupabaseTx,
   markNotificationsReadSupabase,
-  seedSampleOrgSupabaseTx,
+  removeStaffMemberSupabase,
+  submitContactInquirySupabase,
   subscribeSupabaseRealtime,
+  updateCounterStatusSupabase,
+  updateOrganizationSupabase,
   updateTokenStatusSupabaseTx,
 } from '../supabase/supabaseService';
 import {
   AppNotification,
   Branch,
   Counter,
+  CounterStatus,
   Organization,
   PredictionOutput,
   PredictionRecord,
+  PublicLandingSnapshot,
   QueueState,
   QueueToken,
   ServiceEvent,
@@ -33,15 +47,29 @@ import {
 } from '../types/queueless';
 import { useAuth } from './AuthContext';
 
-interface QueueDataContextValue extends DemoSandboxData {
-  dataMode: 'supabase' | 'demo_sandbox';
+interface QueueDataContextValue {
   activeOrgId: string;
   setActiveOrgId: (id: string) => void;
+  publicSnapshot: PublicLandingSnapshot | null;
+  schemaMissing: boolean;
+  organizations: Organization[];
+  branches: Branch[];
+  services: ServiceItem[];
+  counters: Counter[];
+  staff: StaffMember[];
+  queues: QueueState[];
+  tokens: QueueToken[];
+  serviceEvents: ServiceEvent[];
+  predictionRecords: PredictionRecord[];
+  notifications: AppNotification[];
   loading: boolean;
   lastUpdated: string;
   actionBusy: boolean;
   actionError: string | null;
+  actionNotice: string | null;
   clearActionError: () => void;
+  clearActionNotice: () => void;
+  refreshData: () => Promise<void>;
   joinQueue: (orgId: string, serviceId: string) => Promise<QueueToken | null>;
   callNextCustomer: (orgId: string, queueId: string, counterId?: string) => Promise<void>;
   updateTokenStatus: (
@@ -49,16 +77,50 @@ interface QueueDataContextValue extends DemoSandboxData {
     status: TokenStatus,
     opts?: { skipReason?: string; targetQueueId?: string }
   ) => Promise<void>;
+  deleteHistoryToken: (tokenId: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
-  resetDemoSandbox: () => Promise<void>;
-  refreshDemoSandbox: () => Promise<void>;
+  deleteNotification: (notificationId: string) => Promise<void>;
   createOrganization: (params: {
     name: string;
     category: Organization['category'];
     city: string;
     address: string;
   }) => Promise<string>;
-  seedSupabaseSampleOrg: () => Promise<void>;
+  updateOrganization: (
+    orgId: string,
+    updates: {
+      name: string;
+      category: Organization['category'];
+      city: string;
+      address: string;
+    }
+  ) => Promise<void>;
+  deleteOrganization: (orgId: string) => Promise<void>;
+  createService: (params: {
+    orgId: string;
+    name: string;
+    category: string;
+    prefix: string;
+    avgDurationMin: number;
+    activeCounters: number;
+  }) => Promise<string>;
+  deleteService: (serviceId: string) => Promise<void>;
+  createCounter: (params: {
+    orgId: string;
+    branchId: string;
+    serviceId: string;
+    name: string;
+  }) => Promise<void>;
+  updateCounterStatus: (counterId: string, status: CounterStatus) => Promise<void>;
+  deleteCounter: (counterId: string) => Promise<void>;
+  assignStaffByEmail: (params: {
+    orgId: string;
+    email: string;
+    counterId?: string;
+    serviceId?: string;
+  }) => Promise<void>;
+  removeStaffMember: (orgId: string, uid: string) => Promise<void>;
+  submitContactInquiry: (params: { email: string; message: string }) => Promise<void>;
   runPrediction: (params: {
     orgId: string;
     serviceId: string;
@@ -73,133 +135,161 @@ interface QueueDataContextValue extends DemoSandboxData {
 const QueueDataContext = createContext<QueueDataContextValue | null>(null);
 
 export function QueueDataProvider({ children }: { children: React.ReactNode }) {
-  const { user, authReady } = useAuth();
-  const isSupabaseUser = Boolean(authReady && user && user.authMode === 'supabase');
-  const dataMode: 'supabase' | 'demo_sandbox' = isSupabaseUser ? 'supabase' : 'demo_sandbox';
+  const { user, authReady, refreshUserProfile } = useAuth();
+  const isAuthenticated = Boolean(authReady && user);
 
-  const [sandbox, setSandbox] = useState<DemoSandboxData>(() => createInitialDemoSandbox());
-  const [sbOrgs, setSbOrgs] = useState<Organization[]>([]);
-  const [sbBranches, setSbBranches] = useState<Branch[]>([]);
-  const [sbServices, setSbServices] = useState<ServiceItem[]>([]);
-  const [sbCounters, setSbCounters] = useState<Counter[]>([]);
-  const [sbStaff, setSbStaff] = useState<StaffMember[]>([]);
-  const [sbQueues, setSbQueues] = useState<QueueState[]>([]);
-  const [sbCustomerTokens, setSbCustomerTokens] = useState<QueueToken[]>([]);
-  const [sbOrgTokens, setSbOrgTokens] = useState<QueueToken[]>([]);
-  const [sbEvents, setSbEvents] = useState<ServiceEvent[]>([]);
-  const [sbPredictions, setSbPredictions] = useState<PredictionRecord[]>([]);
-  const [sbNotifications, setSbNotifications] = useState<AppNotification[]>([]);
+  const [publicSnapshot, setPublicSnapshot] = useState<PublicLandingSnapshot | null>(null);
+  const [schemaMissing, setSchemaMissing] = useState(false);
 
-  const [activeOrgId, setActiveOrgId] = useState<string>('org_meridian_health');
+  const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [services, setServices] = useState<ServiceItem[]>([]);
+  const [counters, setCounters] = useState<Counter[]>([]);
+  const [staff, setStaff] = useState<StaffMember[]>([]);
+  const [queues, setQueues] = useState<QueueState[]>([]);
+  const [customerTokens, setCustomerTokens] = useState<QueueToken[]>([]);
+  const [orgTokens, setOrgTokens] = useState<QueueToken[]>([]);
+  const [serviceEvents, setServiceEvents] = useState<ServiceEvent[]>([]);
+  const [predictionRecords, setPredictionRecords] = useState<PredictionRecord[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+
+  const [activeOrgId, setActiveOrgId] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [lastUpdated, setLastUpdated] = useState<string>(() => new Date().toISOString());
   const [actionBusy, setActionBusy] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const refreshDemoSandbox = useCallback(async () => {
+  const loadPublicSnapshot = useCallback(async () => {
+    const supabase = await getSupabaseClient();
+    if (!supabase) return;
     try {
-      const res = await fetch('/api/demo/state');
-      if (res.ok) {
-        const next: DemoSandboxData = await res.json();
-        setSandbox(next);
-        setLastUpdated(new Date().toISOString());
+      const { snapshot, schemaMissing: missing } = await fetchPublicLandingSnapshot(supabase);
+      if (missing) {
+        setSchemaMissing(true);
+      } else {
+        setSchemaMissing(false);
+        if (snapshot) setPublicSnapshot(snapshot);
       }
     } catch {
-      // Keep local snapshot if offline
+      // Preserve last snapshot if offline
     }
   }, []);
 
   const syncSupabaseAll = useCallback(
     async (explicitOrgId?: string) => {
-      if (!isSupabaseUser || !user) return;
+      await loadPublicSnapshot();
+
+      if (!isAuthenticated || !user) {
+        setOrganizations([]);
+        setBranches([]);
+        setServices([]);
+        setCounters([]);
+        setStaff([]);
+        setQueues([]);
+        setCustomerTokens([]);
+        setOrgTokens([]);
+        setServiceEvents([]);
+        setPredictionRecords([]);
+        setNotifications([]);
+        setLoading(false);
+        return;
+      }
+
       const supabase = await getSupabaseClient();
-      if (!supabase) return;
+      if (!supabase) {
+        setLoading(false);
+        return;
+      }
 
       try {
-        const [orgs, custTokens, notifs] = await Promise.all([
+        const [orgs, dir, custTokens, notifs] = await Promise.all([
           fetchOrganizations(supabase),
+          fetchDirectorySubcollections(supabase),
           fetchCustomerTokens(supabase, user.uid),
           fetchUserNotifications(supabase, user.uid),
         ]);
 
-        setSbOrgs(orgs);
-        setSbCustomerTokens(custTokens);
-        setSbNotifications(notifs);
+        setSchemaMissing(false);
+        setOrganizations(orgs);
+        setBranches(dir.branches);
+        setServices(dir.services);
+        setQueues(dir.queues);
+        setCustomerTokens(custTokens);
+        setNotifications(notifs);
 
-        const targetOrgId =
+        const preferredOrgId =
           explicitOrgId && orgs.some((o) => o.id === explicitOrgId)
             ? explicitOrgId
-            : orgs.some((o) => o.id === activeOrgId)
-              ? activeOrgId
-              : orgs[0]?.id || '';
+            : user.orgId && orgs.some((o) => o.id === user.orgId)
+              ? user.orgId
+              : activeOrgId && orgs.some((o) => o.id === activeOrgId)
+                ? activeOrgId
+                : orgs[0]?.id || '';
 
-        if (targetOrgId && targetOrgId !== activeOrgId) {
-          setActiveOrgId(targetOrgId);
+        if (preferredOrgId !== activeOrgId) {
+          setActiveOrgId(preferredOrgId);
         }
 
-        if (targetOrgId) {
-          const activeOrg = orgs.find((o) => o.id === targetOrgId);
-          const sub = await fetchOrgSubcollections(supabase, targetOrgId);
-          setSbBranches(sub.branches);
-          setSbServices(sub.services);
-          setSbQueues(sub.queues);
-
+        if (preferredOrgId) {
+          const activeOrg = orgs.find((o) => o.id === preferredOrgId);
           const isPrivilegedForOrg =
             user.role === 'platform_admin' ||
             activeOrg?.ownerId === user.uid ||
-            user.orgId === targetOrgId;
+            user.orgId === preferredOrgId;
 
           if (isPrivilegedForOrg) {
-            const [ops, orgToks] = await Promise.all([
-              fetchOrgOperations(supabase, targetOrgId),
-              fetchOrgTokens(supabase, targetOrgId),
+            const [ops, oTokens] = await Promise.all([
+              fetchOrgOperations(supabase, preferredOrgId),
+              fetchOrgTokens(supabase, preferredOrgId),
             ]);
-            setSbCounters(ops.counters);
-            setSbStaff(ops.staff);
-            setSbEvents(ops.events);
-            setSbPredictions(ops.predictions);
-            setSbOrgTokens(orgToks);
+            setCounters(ops.counters);
+            setStaff(ops.staff);
+            setServiceEvents(ops.events);
+            setPredictionRecords(ops.predictions);
+            setOrgTokens(oTokens);
           } else {
-            setSbCounters([]);
-            setSbStaff([]);
-            setSbEvents([]);
-            setSbPredictions([]);
-            setSbOrgTokens([]);
+            setCounters([]);
+            setStaff([]);
+            setServiceEvents([]);
+            setPredictionRecords([]);
+            setOrgTokens([]);
           }
         } else {
-          setSbBranches([]);
-          setSbServices([]);
-          setSbQueues([]);
-          setSbCounters([]);
-          setSbStaff([]);
-          setSbEvents([]);
-          setSbPredictions([]);
-          setSbOrgTokens([]);
+          setCounters([]);
+          setStaff([]);
+          setServiceEvents([]);
+          setPredictionRecords([]);
+          setOrgTokens([]);
         }
 
         setLastUpdated(new Date().toISOString());
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed loading Supabase data.';
+        if (isSchemaMissingError(message)) {
+          setSchemaMissing(true);
+        }
         setActionError(message);
       } finally {
         setLoading(false);
       }
     },
-    [isSupabaseUser, user, activeOrgId]
+    [isAuthenticated, user, activeOrgId, loadPublicSnapshot]
   );
 
-  // Poll demo sandbox gently when in demo_sandbox mode so cross-role updates stay live
+  // Fetch public snapshot for landing page visitors
   useEffect(() => {
-    if (dataMode !== 'demo_sandbox') return;
-    refreshDemoSandbox();
-    const timer = setInterval(refreshDemoSandbox, 4000);
-    return () => clearInterval(timer);
-  }, [dataMode, refreshDemoSandbox]);
+    loadPublicSnapshot();
+  }, [loadPublicSnapshot]);
 
-  // Real-time Supabase Postgres + Realtime subscriptions when signed in with Supabase
+  // Real-time Supabase Postgres + Realtime subscriptions when signed in
   useEffect(() => {
-    if (!isSupabaseUser || !user) return;
+    if (!isAuthenticated || !user) {
+      syncSupabaseAll();
+      return;
+    }
+
     let active = true;
     let cleanupRealtime = () => {};
 
@@ -227,53 +317,32 @@ export function QueueDataProvider({ children }: { children: React.ReactNode }) {
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       cleanupRealtime();
     };
-  }, [isSupabaseUser, user?.uid, activeOrgId, syncSupabaseAll]);
+  }, [isAuthenticated, user?.uid, activeOrgId, syncSupabaseAll]);
 
-  const mergedSbTokens = React.useMemo(() => {
+  const tokens = React.useMemo(() => {
     const map = new Map<string, QueueToken>();
-    for (const t of sbCustomerTokens) map.set(t.id, t);
-    for (const t of sbOrgTokens) map.set(t.id, t);
+    for (const t of customerTokens) map.set(t.id, t);
+    for (const t of orgTokens) map.set(t.id, t);
     return Array.from(map.values()).sort((a, b) => a.ticketNumber - b.ticketNumber);
-  }, [sbCustomerTokens, sbOrgTokens]);
+  }, [customerTokens, orgTokens]);
 
-  const organizations = dataMode === 'supabase' ? sbOrgs : sandbox.organizations;
-  const branches = dataMode === 'supabase' ? sbBranches : sandbox.branches;
-  const services = dataMode === 'supabase' ? sbServices : sandbox.services;
-  const counters = dataMode === 'supabase' ? sbCounters : sandbox.counters;
-  const staff = dataMode === 'supabase' ? sbStaff : sandbox.staff;
-  const queues = dataMode === 'supabase' ? sbQueues : sandbox.queues;
-  const tokens = dataMode === 'supabase' ? mergedSbTokens : sandbox.tokens;
-  const serviceEvents = dataMode === 'supabase' ? sbEvents : sandbox.serviceEvents;
-  const predictionRecords = dataMode === 'supabase' ? sbPredictions : sandbox.predictionRecords;
-  const notifications = dataMode === 'supabase' ? sbNotifications : sandbox.notifications;
+  const requireAuthSupabase = async () => {
+    if (!user) throw new Error('Authentication required. Please sign in first.');
+    const supabase = await getSupabaseClient();
+    if (!supabase) throw new Error('Supabase client is not initialized.');
+    return supabase;
+  };
 
   const joinQueue = async (orgId: string, serviceId: string): Promise<QueueToken | null> => {
     setActionError(null);
+    setActionNotice(null);
     setActionBusy(true);
     try {
-      if (dataMode === 'supabase' && user) {
-        const supabase = await getSupabaseClient();
-        if (!supabase) throw new Error('Supabase client is not initialized.');
-        const token = await joinQueueSupabaseTx(supabase, orgId, serviceId);
-        await syncSupabaseAll(orgId);
-        return token;
-      }
-
-      const res = await fetch('/api/demo/join-queue', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          orgId,
-          serviceId,
-          customerUid: user?.uid || 'demo_customer',
-          customerName: user?.displayName || 'Alex Rivera',
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to join queue.');
-      setSandbox(data.state);
-      setLastUpdated(new Date().toISOString());
-      return data.token;
+      const supabase = await requireAuthSupabase();
+      const token = await joinQueueSupabaseTx(supabase, orgId, serviceId);
+      setActionNotice(`Issued digital token ${token.tokenCode} (Position #${token.position}).`);
+      await syncSupabaseAll(orgId);
+      return token;
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to join queue.');
       return null;
@@ -284,31 +353,13 @@ export function QueueDataProvider({ children }: { children: React.ReactNode }) {
 
   const callNextCustomer = async (orgId: string, queueId: string, counterId?: string) => {
     setActionError(null);
+    setActionNotice(null);
     setActionBusy(true);
     try {
-      if (dataMode === 'supabase' && user) {
-        const supabase = await getSupabaseClient();
-        if (!supabase) throw new Error('Supabase client is not initialized.');
-        await callNextTokenSupabaseTx(supabase, orgId, queueId, counterId);
-        await syncSupabaseAll(orgId);
-        return;
-      }
-
-      const res = await fetch('/api/demo/call-next', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          orgId,
-          queueId,
-          counterId,
-          staffUid: user?.uid || 'demo_staff',
-          staffName: user?.displayName || 'Staff Operator',
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'No waiting tokens found.');
-      setSandbox(data.state);
-      setLastUpdated(new Date().toISOString());
+      const supabase = await requireAuthSupabase();
+      const called = await callNextTokenSupabaseTx(supabase, orgId, queueId, counterId);
+      setActionNotice(`Called token ${called.tokenCode} (${called.customerName}).`);
+      await syncSupabaseAll(orgId);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to call next token.');
     } finally {
@@ -322,37 +373,22 @@ export function QueueDataProvider({ children }: { children: React.ReactNode }) {
     opts?: { skipReason?: string; targetQueueId?: string }
   ) => {
     setActionError(null);
+    setActionNotice(null);
     setActionBusy(true);
     try {
-      if (dataMode === 'supabase' && user) {
-        const supabase = await getSupabaseClient();
-        if (!supabase) throw new Error('Supabase client is not initialized.');
-        await updateTokenStatusSupabaseTx(supabase, {
-          tokenId,
-          status,
-          skipReason: opts?.skipReason,
-          targetQueueId: opts?.targetQueueId,
-        });
-        await syncSupabaseAll();
-        return;
-      }
-
-      const res = await fetch('/api/demo/update-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tokenId,
-          status,
-          skipReason: opts?.skipReason,
-          targetQueueId: opts?.targetQueueId,
-          staffUid: user?.uid,
-          staffName: user?.displayName,
-        }),
+      const supabase = await requireAuthSupabase();
+      const updated = await updateTokenStatusSupabaseTx(supabase, {
+        tokenId,
+        status,
+        skipReason: opts?.skipReason,
+        targetQueueId: opts?.targetQueueId,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update token.');
-      setSandbox(data.state);
-      setLastUpdated(new Date().toISOString());
+      setActionNotice(
+        opts?.targetQueueId
+          ? `Token ${updated.tokenCode} transferred to ${updated.serviceName}.`
+          : `Token ${updated.tokenCode} marked ${updated.status}.`
+      );
+      await syncSupabaseAll();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to update token.');
     } finally {
@@ -360,36 +396,41 @@ export function QueueDataProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const markAllNotificationsRead = async () => {
-    if (dataMode === 'supabase' && user) {
-      const supabase = await getSupabaseClient();
-      if (!supabase) return;
-      await markNotificationsReadSupabase(supabase, user.uid);
+  const deleteHistoryToken = async (tokenId: string) => {
+    setActionError(null);
+    setActionNotice(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await deleteCustomerHistoryTokenSupabase(supabase, tokenId);
+      setActionNotice('History record deleted.');
       await syncSupabaseAll();
-      return;
-    }
-    const res = await fetch('/api/demo/notifications/read', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: user?.uid }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setSandbox((prev) => ({ ...prev, notifications: data.notifications }));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to delete record.');
+    } finally {
+      setActionBusy(false);
     }
   };
 
-  const resetDemoSandbox = async () => {
-    setActionBusy(true);
+  const markAllNotificationsRead = async () => {
+    if (!user) return;
     try {
-      const res = await fetch('/api/demo/reset', { method: 'POST' });
-      if (res.ok) {
-        const next: DemoSandboxData = await res.json();
-        setSandbox(next);
-        setLastUpdated(new Date().toISOString());
-      }
-    } finally {
-      setActionBusy(false);
+      const supabase = await requireAuthSupabase();
+      await markNotificationsReadSupabase(supabase, user.uid);
+      await syncSupabaseAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed updating notifications.');
+    }
+  };
+
+  const deleteNotification = async (notificationId: string) => {
+    setActionError(null);
+    try {
+      const supabase = await requireAuthSupabase();
+      await deleteNotificationSupabase(supabase, notificationId);
+      await syncSupabaseAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed deleting notification.');
     }
   };
 
@@ -399,48 +440,206 @@ export function QueueDataProvider({ children }: { children: React.ReactNode }) {
     city: string;
     address: string;
   }): Promise<string> => {
-    if (dataMode === 'supabase' && user) {
-      const supabase = await getSupabaseClient();
-      if (!supabase) throw new Error('Supabase client is not initialized.');
-      const id = await createOrganizationSupabaseTx(supabase, params);
-      setActiveOrgId(id);
-      await syncSupabaseAll(id);
-      return id;
-    }
-    const id = `org_${Date.now()}`;
-    const now = new Date().toISOString();
-    const newOrg: Organization = {
-      id,
-      name: params.name,
-      category: params.category,
-      city: params.city,
-      address: params.address,
-      ownerId: user?.uid || 'demo_org_admin',
-      activeCounters: 2,
-      isActive: true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    setSandbox((prev) => ({ ...prev, organizations: [newOrg, ...prev.organizations] }));
-    setActiveOrgId(id);
-    return id;
-  };
-
-  const seedSupabaseSampleOrg = async () => {
-    if (dataMode !== 'supabase' || !user) return;
     setActionError(null);
+    setActionNotice(null);
     setActionBusy(true);
     try {
-      const supabase = await getSupabaseClient();
-      if (!supabase) throw new Error('Supabase client is not initialized.');
-      const orgId = await seedSampleOrgSupabaseTx(supabase);
-      setActiveOrgId(orgId);
-      await syncSupabaseAll(orgId);
+      const supabase = await requireAuthSupabase();
+      const id = await createOrganizationSupabaseTx(supabase, params);
+      setActiveOrgId(id);
+      await refreshUserProfile();
+      await syncSupabaseAll(id);
+      setActionNotice(`Organization "${params.name}" created in Supabase PostgreSQL.`);
+      return id;
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed seeding sample organization.');
+      const msg = err instanceof Error ? err.message : 'Failed creating organization.';
+      setActionError(msg);
+      throw new Error(msg);
     } finally {
       setActionBusy(false);
     }
+  };
+
+  const updateOrganization = async (
+    orgId: string,
+    updates: { name: string; category: Organization['category']; city: string; address: string }
+  ) => {
+    setActionError(null);
+    setActionNotice(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await updateOrganizationSupabase(supabase, orgId, updates);
+      await syncSupabaseAll(orgId);
+      setActionNotice(`Updated "${updates.name}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed updating organization.';
+      setActionError(msg);
+      throw new Error(msg);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const deleteOrganization = async (orgId: string) => {
+    setActionError(null);
+    setActionNotice(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await deleteOrganizationSupabase(supabase, orgId);
+      setActiveOrgId('');
+      await refreshUserProfile();
+      await syncSupabaseAll();
+      setActionNotice('Organization deleted from Supabase PostgreSQL.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed deleting organization.';
+      setActionError(msg);
+      throw new Error(msg);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const createService = async (params: {
+    orgId: string;
+    name: string;
+    category: string;
+    prefix: string;
+    avgDurationMin: number;
+    activeCounters: number;
+  }): Promise<string> => {
+    setActionError(null);
+    setActionNotice(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      const svcId = await createServiceSupabaseTx(supabase, params);
+      await syncSupabaseAll(params.orgId);
+      setActionNotice(`Service "${params.name}" and live queue created.`);
+      return svcId;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed creating service.';
+      setActionError(msg);
+      throw new Error(msg);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const deleteService = async (serviceId: string) => {
+    setActionError(null);
+    setActionNotice(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await deleteServiceSupabase(supabase, serviceId);
+      await syncSupabaseAll();
+      setActionNotice('Service deleted.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed deleting service.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const createCounter = async (params: {
+    orgId: string;
+    branchId: string;
+    serviceId: string;
+    name: string;
+  }) => {
+    setActionError(null);
+    setActionNotice(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await createCounterSupabase(supabase, params);
+      await syncSupabaseAll(params.orgId);
+      setActionNotice(`Counter "${params.name}" added.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed creating counter.';
+      setActionError(msg);
+      throw new Error(msg);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const updateCounterStatus = async (counterId: string, status: CounterStatus) => {
+    setActionError(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await updateCounterStatusSupabase(supabase, counterId, status);
+      await syncSupabaseAll();
+      setActionNotice(`Counter status set to ${status}.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed updating counter status.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const deleteCounter = async (counterId: string) => {
+    setActionError(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await deleteCounterSupabase(supabase, counterId);
+      await syncSupabaseAll();
+      setActionNotice('Counter removed.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed removing counter.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const assignStaffByEmail = async (params: {
+    orgId: string;
+    email: string;
+    counterId?: string;
+    serviceId?: string;
+  }) => {
+    setActionError(null);
+    setActionNotice(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await assignStaffByEmailSupabaseTx(supabase, params);
+      await syncSupabaseAll(params.orgId);
+      setActionNotice(`Assigned ${params.email.trim().toLowerCase()} to staff roster.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed assigning staff member.';
+      setActionError(msg);
+      throw new Error(msg);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const removeStaffMember = async (orgId: string, uid: string) => {
+    setActionError(null);
+    setActionBusy(true);
+    try {
+      const supabase = await requireAuthSupabase();
+      await removeStaffMemberSupabase(supabase, orgId, uid);
+      await syncSupabaseAll(orgId);
+      setActionNotice('Staff assignment removed.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed removing staff member.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const submitContactInquiry = async (params: { email: string; message: string }) => {
+    const supabase = await getSupabaseClient();
+    if (!supabase) {
+      throw new Error('Supabase client is not configured.');
+    }
+    await submitContactInquirySupabase(supabase, params);
   };
 
   const runPrediction = async (params: {
@@ -464,7 +663,7 @@ export function QueueDataProvider({ children }: { children: React.ReactNode }) {
       });
       if (res.ok) return await res.json();
     } catch {
-      // Fallback to local engine
+      // Fallback to deterministic local calculation
     }
     return predictQueueWaitTime({
       ...params,
@@ -476,9 +675,10 @@ export function QueueDataProvider({ children }: { children: React.ReactNode }) {
   return (
     <QueueDataContext.Provider
       value={{
-        dataMode,
         activeOrgId,
         setActiveOrgId,
+        publicSnapshot,
+        schemaMissing,
         organizations,
         branches,
         services,
@@ -493,15 +693,27 @@ export function QueueDataProvider({ children }: { children: React.ReactNode }) {
         lastUpdated,
         actionBusy,
         actionError,
+        actionNotice,
         clearActionError: () => setActionError(null),
+        clearActionNotice: () => setActionNotice(null),
+        refreshData: () => syncSupabaseAll(),
         joinQueue,
         callNextCustomer,
         updateTokenStatus,
+        deleteHistoryToken,
         markAllNotificationsRead,
-        resetDemoSandbox,
-        refreshDemoSandbox,
+        deleteNotification,
         createOrganization,
-        seedSupabaseSampleOrg,
+        updateOrganization,
+        deleteOrganization,
+        createService,
+        deleteService,
+        createCounter,
+        updateCounterStatus,
+        deleteCounter,
+        assignStaffByEmail,
+        removeStaffMember,
+        submitContactInquiry,
         runPrediction,
       }}
     >

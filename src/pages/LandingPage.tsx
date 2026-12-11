@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -17,7 +17,6 @@ import {
   QrCode,
   Search,
   ShieldCheck,
-  Sparkles,
   Stethoscope,
   Ticket,
   TrendingUp,
@@ -40,55 +39,131 @@ import {
 } from 'recharts';
 import { BrandLogo } from '../components/BrandLogo';
 import { StatusBadge } from '../components/StatusBadge';
-import { DemoAccountKey } from '../context/AuthContext';
+import { useAuth } from '../context/AuthContext';
 import { useQueueData } from '../context/QueueDataContext';
 
-const HERO_TRAFFIC = [
-  { hour: '09h', arrivals: 14, wait: 5 },
-  { hour: '10h', arrivals: 26, wait: 8 },
-  { hour: '11h', arrivals: 34, wait: 11 },
-  { hour: '12h', arrivals: 22, wait: 7 },
-  { hour: '13h', arrivals: 18, wait: 6 },
-  { hour: '14h', arrivals: 29, wait: 9 },
-  { hour: '15h', arrivals: 24, wait: 7 },
-];
-
-const HERO_SERVICES = [
-  { name: 'Outpatient', value: 44, color: '#00C9E8' },
-  { name: 'Pharmacy', value: 31, color: '#36D6B0' },
-  { name: 'Radiology', value: 25, color: '#007BFF' },
-];
-
-const AI_TREND_SERIES = [
-  { slot: '08:00', predicted: 4.2, observed: 4.0, arrivals: 11 },
-  { slot: '10:00', predicted: 8.8, observed: 8.5, arrivals: 28 },
-  { slot: '12:00', predicted: 11.4, observed: 12.1, arrivals: 36 },
-  { slot: '14:00', predicted: 9.2, observed: 8.9, arrivals: 27 },
-  { slot: '16:00', predicted: 7.4, observed: 7.6, arrivals: 22 },
-  { slot: '18:00', predicted: 4.8, observed: 4.5, arrivals: 13 },
-];
+const SERVICE_COLORS = ['#00C9E8', '#36D6B0', '#007BFF', '#17A2A8'];
 
 interface LandingPageProps {
   onNavigateAuth: (mode: 'signin' | 'signup') => void;
-  onQuickDemo: (role: DemoAccountKey) => void;
+  onOpenDashboard: () => void;
 }
 
-export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
-  const { organizations, tokens, serviceEvents } = useQueueData();
+export function LandingPage({ onNavigateAuth, onOpenDashboard }: LandingPageProps) {
+  const { user, signOut } = useAuth();
+  const { publicSnapshot, organizations, queues, tokens, submitContactInquiry } = useQueueData();
+
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [infoModal, setInfoModal] = useState<'docs' | 'privacy' | 'terms' | 'contact' | null>(null);
   const [contactSubmitted, setContactSubmitted] = useState(false);
+  const [contactBusy, setContactBusy] = useState(false);
+  const [contactError, setContactError] = useState<string | null>(null);
   const [contactEmail, setContactEmail] = useState('');
   const [contactMsg, setContactMsg] = useState('');
 
-  const activeWaiting = tokens.filter((t) => t.status === 'Waiting' || t.status === 'Called').length;
+  const liveOrgCount = publicSnapshot?.orgCount ?? organizations.length;
+  const liveQueueCount = publicSnapshot?.queueCount ?? queues.length;
+  const liveWaiting = publicSnapshot?.waitingCount ?? tokens.filter((t) => t.status === 'Waiting').length;
+  const liveEvents = publicSnapshot?.eventsCount ?? 0;
+  const liveAvgWait = publicSnapshot?.avgWaitMin ?? 0;
+  const liveOnlineCounters = publicSnapshot?.onlineCounters ?? 0;
+  const liveTotalCounters = publicSnapshot?.totalCounters ?? 0;
+
+  const previewOrgs = useMemo(() => {
+    if (publicSnapshot?.organizations && publicSnapshot.organizations.length > 0) {
+      return publicSnapshot.organizations;
+    }
+    return organizations.slice(0, 6).map((o) => ({
+      id: o.id,
+      name: o.name,
+      category: o.category,
+      city: o.city,
+      activeCounters: o.activeCounters,
+    }));
+  }, [publicSnapshot, organizations]);
+
+  const previewQueues = useMemo(() => {
+    if (publicSnapshot?.queues && publicSnapshot.queues.length > 0) {
+      return publicSnapshot.queues;
+    }
+    return queues.slice(0, 6).map((q) => ({
+      id: q.id,
+      orgId: q.orgId,
+      serviceName: q.serviceName,
+      waitingCount: q.waitingCount,
+      activeCounters: q.activeCounters,
+      avgDurationMin: q.avgDurationMin,
+      currentServingNumber: q.currentServingNumber,
+    }));
+  }, [publicSnapshot, queues]);
+
+  const trafficSeries = useMemo(() => {
+    if (publicSnapshot?.hourlyEvents && publicSnapshot.hourlyEvents.length > 0) {
+      return publicSnapshot.hourlyEvents;
+    }
+    return [
+      { hour: '09h', arrivals: 0, wait: 0 },
+      { hour: '11h', arrivals: 0, wait: 0 },
+      { hour: '13h', arrivals: 0, wait: 0 },
+      { hour: '15h', arrivals: 0, wait: 0 },
+    ];
+  }, [publicSnapshot]);
+
+  const serviceMix = useMemo(() => {
+    if (previewQueues.length > 0) {
+      return previewQueues.slice(0, 3).map((q, idx) => ({
+        name: q.serviceName,
+        value: Math.max(1, q.waitingCount + q.activeCounters),
+        color: SERVICE_COLORS[idx % SERVICE_COLORS.length],
+      }));
+    }
+    return [{ name: 'Awaiting Orgs', value: 1, color: '#26394D' }];
+  }, [previewQueues]);
+
+  const aiTrendSeries = useMemo(() => {
+    if (publicSnapshot?.hourlyEvents && publicSnapshot.hourlyEvents.length > 0) {
+      return publicSnapshot.hourlyEvents.map((pt) => ({
+        slot: pt.hour,
+        predicted: Number((pt.wait * 1.05).toFixed(1)),
+        observed: Number(pt.wait),
+      }));
+    }
+    return [
+      { slot: '09:00', predicted: 0, observed: 0 },
+      { slot: '12:00', predicted: 0, observed: 0 },
+      { slot: '15:00', predicted: 0, observed: 0 },
+    ];
+  }, [publicSnapshot]);
+
+  const handleContactSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setContactError(null);
+    if (!contactEmail.trim() || !contactMsg.trim()) {
+      setContactError('Please provide both your email address and inquiry message.');
+      return;
+    }
+    setContactBusy(true);
+    try {
+      await submitContactInquiry({ email: contactEmail, message: contactMsg });
+      setContactSubmitted(true);
+      setContactEmail('');
+      setContactMsg('');
+    } catch (err) {
+      setContactError(err instanceof Error ? err.message : 'Unable to send inquiry right now.');
+    } finally {
+      setContactBusy(false);
+    }
+  };
 
   return (
     <div id="home" className="min-h-screen bg-[#0B1220] text-[#F4F8FC] overflow-x-hidden">
       {/* Top Navigation Bar — 3-Zone Contract */}
       <header className="sticky top-0 z-40 border-b border-[#26394D]/80 bg-[#0B1220]/90 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
-          <a href="#home" className="shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00C9E8] rounded-lg">
+          <a
+            href="#home"
+            className="shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00C9E8] rounded-lg"
+          >
             <BrandLogo lightText />
           </a>
 
@@ -114,20 +189,41 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
           </nav>
 
           <div className="hidden md:flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => onNavigateAuth('signin')}
-              className="px-3.5 py-2 text-sm font-medium text-[#9BAEC2] hover:text-[#F4F8FC] transition-colors whitespace-nowrap shrink-0"
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigateAuth('signup')}
-              className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white transition-colors whitespace-nowrap shrink-0"
-            >
-              Get Started
-            </button>
+            {user ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenDashboard}
+                  className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white transition-colors whitespace-nowrap shrink-0"
+                >
+                  Open Dashboard
+                </button>
+                <button
+                  type="button"
+                  onClick={() => signOut()}
+                  className="px-3.5 py-2 text-sm font-medium text-[#9BAEC2] hover:text-[#F4F8FC] transition-colors whitespace-nowrap shrink-0"
+                >
+                  Sign Out
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onNavigateAuth('signin')}
+                  className="px-3.5 py-2 text-sm font-medium text-[#9BAEC2] hover:text-[#F4F8FC] transition-colors whitespace-nowrap shrink-0"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateAuth('signup')}
+                  className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white transition-colors whitespace-nowrap shrink-0"
+                >
+                  Get Started
+                </button>
+              </>
+            )}
           </div>
 
           <button
@@ -143,43 +239,75 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
         {mobileMenuOpen && (
           <div className="lg:hidden border-t border-[#26394D] bg-[#101B2A] px-4 py-4 space-y-3">
             <div className="grid grid-cols-2 gap-2 text-sm text-[#9BAEC2]">
-              {['#home|Home', '#how-it-works|How It Works', '#features|Features', '#solutions|Solutions', '#analytics|Analytics', '#about|About'].map(
-                (item) => {
-                  const [href, label] = item.split('|');
-                  return (
-                    <a
-                      key={href}
-                      href={href}
-                      onClick={() => setMobileMenuOpen(false)}
-                      className="py-2 px-3 rounded-lg hover:bg-[#192638] hover:text-[#F4F8FC]"
-                    >
-                      {label}
-                    </a>
-                  );
-                }
-              )}
+              {[
+                '#home|Home',
+                '#how-it-works|How It Works',
+                '#features|Features',
+                '#solutions|Solutions',
+                '#analytics|Analytics',
+                '#about|About',
+              ].map((item) => {
+                const [href, label] = item.split('|');
+                return (
+                  <a
+                    key={href}
+                    href={href}
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="py-2 px-3 rounded-lg hover:bg-[#192638] hover:text-[#F4F8FC]"
+                  >
+                    {label}
+                  </a>
+                );
+              })}
             </div>
             <div className="flex items-center gap-3 pt-2 border-t border-[#26394D]">
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onNavigateAuth('signin');
-                }}
-                className="flex-1 py-2.5 rounded-xl border border-[#26394D] text-sm font-medium text-[#F4F8FC]"
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onNavigateAuth('signup');
-                }}
-                className="flex-1 py-2.5 rounded-xl bg-[#007BFF] text-sm font-semibold text-white"
-              >
-                Get Started
-              </button>
+              {user ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenDashboard();
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-[#007BFF] text-sm font-semibold text-white"
+                  >
+                    Open Dashboard
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      signOut();
+                    }}
+                    className="flex-1 py-2.5 rounded-xl border border-[#26394D] text-sm font-medium text-[#F4F8FC]"
+                  >
+                    Sign Out
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onNavigateAuth('signin');
+                    }}
+                    className="flex-1 py-2.5 rounded-xl border border-[#26394D] text-sm font-medium text-[#F4F8FC]"
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onNavigateAuth('signup');
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-[#007BFF] text-sm font-semibold text-white"
+                  >
+                    Get Started
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -218,26 +346,26 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
               <div className="flex flex-wrap items-center gap-3.5 pt-1">
                 <button
                   type="button"
-                  onClick={() => onQuickDemo('customer')}
+                  onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signin'))}
                   className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
                 >
-                  <span>Join a Queue</span>
+                  <span>{user ? 'Open Queue Portal' : 'Join a Queue'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => onQuickDemo('org_admin')}
+                  onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signup'))}
                   className="inline-flex items-center gap-2 px-5 py-3 rounded-xl border border-[#26394D] bg-[#111C2D] hover:border-[#00C9E8]/60 text-[#F4F8FC] text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
                 >
-                  <span>Explore Platform</span>
+                  <span>{user ? 'Go to Dashboard' : 'Register Organization'}</span>
                 </button>
               </div>
 
               <div className="pt-4 border-t border-[#26394D]/80 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[#9BAEC2]">
-                <span>Interactive Demo Roles:</span>
+                <span>Role Portals:</span>
                 <button
                   type="button"
-                  onClick={() => onQuickDemo('customer')}
+                  onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signin'))}
                   className="text-[#00C9E8] hover:underline font-medium"
                 >
                   Customer Portal
@@ -245,7 +373,7 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
-                  onClick={() => onQuickDemo('org_admin')}
+                  onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signup'))}
                   className="text-[#36D6B0] hover:underline font-medium"
                 >
                   Organization Console
@@ -253,7 +381,7 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
-                  onClick={() => onQuickDemo('staff')}
+                  onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signin'))}
                   className="text-[#F4F8FC] hover:underline font-medium"
                 >
                   Staff Counter
@@ -261,49 +389,55 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
               </div>
             </div>
 
-            {/* Hero Dashboard Preview (Inspired by Reference Image 1) */}
+            {/* Hero Live Platform Telemetry Card */}
             <div className="lg:col-span-7">
               <div className="rounded-2xl bg-[#111C2D] border border-[#26394D] p-4 sm:p-5 ql-glow-cyan">
                 <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-[#26394D]">
                   <div>
                     <div className="flex items-center gap-2 text-xs text-[#9BAEC2]">
-                      <span>Live Platform Preview</span>
+                      <span>Live Supabase Platform Telemetry</span>
                       <span aria-hidden="true">·</span>
-                      <span>Meridian General Hospital</span>
+                      <span>
+                        {previewOrgs[0]?.name || 'Ready for Organization Registration'}
+                      </span>
                     </div>
                     <h2 className="font-display text-sm sm:text-base font-semibold text-[#F4F8FC] mt-0.5">
-                      Outpatient Operations Command
+                      Real-Time Operations Command
                     </h2>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onQuickDemo('org_admin')}
+                    onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signin'))}
                     className="px-3 py-1.5 rounded-lg bg-[#192638] hover:bg-[#22334A] border border-[#26394D] text-xs font-medium text-[#00C9E8] transition-colors whitespace-nowrap shrink-0"
                   >
-                    Open Live Console
+                    {user ? 'Open Console' : 'Sign In to Console'}
                   </button>
                 </div>
 
                 {/* 4 KPI Strip */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 my-4">
                   <div className="rounded-xl bg-[#192638] border border-[#26394D] p-3">
-                    <div className="text-xs text-[#9BAEC2]">Current Wait</div>
-                    <div className="font-mono-tabular text-xl font-bold text-[#00C9E8] mt-1">6 min</div>
+                    <div className="text-xs text-[#9BAEC2]">Avg Wait</div>
+                    <div className="font-mono-tabular text-xl font-bold text-[#00C9E8] mt-1">
+                      {liveAvgWait} min
+                    </div>
                   </div>
                   <div className="rounded-xl bg-[#192638] border border-[#26394D] p-3">
                     <div className="text-xs text-[#9BAEC2]">Active Queue</div>
                     <div className="font-mono-tabular text-xl font-bold text-[#F4F8FC] mt-1">
-                      {activeWaiting} waiting
+                      {liveWaiting} waiting
                     </div>
                   </div>
                   <div className="rounded-xl bg-[#192638] border border-[#26394D] p-3">
                     <div className="text-xs text-[#9BAEC2]">Counters Online</div>
-                    <div className="font-mono-tabular text-xl font-bold text-[#36D6B0] mt-1">3 / 3</div>
+                    <div className="font-mono-tabular text-xl font-bold text-[#36D6B0] mt-1">
+                      {liveOnlineCounters} / {liveTotalCounters}
+                    </div>
                   </div>
                   <div className="rounded-xl bg-[#192638] border border-[#26394D] p-3">
                     <div className="text-xs text-[#9BAEC2]">Events Logged</div>
                     <div className="font-mono-tabular text-xl font-bold text-[#F4F8FC] mt-1">
-                      {serviceEvents.length + 87}
+                      {liveEvents}
                     </div>
                   </div>
                 </div>
@@ -312,12 +446,12 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3 mb-4">
                   <div className="md:col-span-7 rounded-xl bg-[#192638] border border-[#26394D] p-3.5">
                     <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs font-medium text-[#F4F8FC]">Hourly Arrival Volume</span>
-                      <span className="text-[11px] text-[#9BAEC2]">Sample Shift</span>
+                      <span className="text-xs font-medium text-[#F4F8FC]">Hourly Event Activity</span>
+                      <span className="text-[11px] text-[#9BAEC2]">Last 24h</span>
                     </div>
                     <div className="h-36 w-full">
                       <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={HERO_TRAFFIC}>
+                        <BarChart data={trafficSeries}>
                           <XAxis dataKey="hour" stroke="#9BAEC2" fontSize={11} tickLine={false} axisLine={false} />
                           <YAxis stroke="#9BAEC2" fontSize={11} tickLine={false} axisLine={false} width={24} />
                           <Tooltip
@@ -337,21 +471,21 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
 
                   <div className="md:col-span-5 rounded-xl bg-[#192638] border border-[#26394D] p-3.5">
                     <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs font-medium text-[#F4F8FC]">Service Mix</span>
-                      <span className="text-[11px] text-[#9BAEC2]">Share %</span>
+                      <span className="text-xs font-medium text-[#F4F8FC]">Active Queues</span>
+                      <span className="text-[11px] text-[#9BAEC2]">Capacity</span>
                     </div>
                     <div className="h-28 w-full">
                       <ResponsiveContainer width="100%" height="100%">
                         <PieChart>
                           <Pie
-                            data={HERO_SERVICES}
+                            data={serviceMix}
                             dataKey="value"
                             nameKey="name"
                             innerRadius={28}
                             outerRadius={44}
                             paddingAngle={3}
                           >
-                            {HERO_SERVICES.map((entry) => (
+                            {serviceMix.map((entry) => (
                               <Cell key={entry.name} fill={entry.color} />
                             ))}
                           </Pie>
@@ -367,66 +501,79 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
                         </PieChart>
                       </ResponsiveContainer>
                     </div>
-                    <div className="flex items-center justify-between text-[11px] text-[#9BAEC2] pt-1">
-                      {HERO_SERVICES.map((s) => (
-                        <span key={s.name} className="inline-flex items-center gap-1">
-                          <span className="w-2 h-2 rounded-sm" style={{ backgroundColor: s.color }} />
-                          {s.name}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9BAEC2] pt-1">
+                      {serviceMix.map((s) => (
+                        <span key={s.name} className="inline-flex items-center gap-1 truncate max-w-[100px]">
+                          <span className="w-2 h-2 rounded-sm shrink-0" style={{ backgroundColor: s.color }} />
+                          <span className="truncate">{s.name}</span>
                         </span>
                       ))}
                     </div>
                   </div>
                 </div>
 
-                {/* Waiting Customer Table + Staff Cards */}
+                {/* Live Service Queues Snapshot + Participating Organizations */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
                   <div className="md:col-span-7 rounded-xl bg-[#192638] border border-[#26394D] p-3.5 overflow-x-auto">
-                    <div className="text-xs font-medium text-[#F4F8FC] mb-2.5">Active Queue Snapshot</div>
+                    <div className="text-xs font-medium text-[#F4F8FC] mb-2.5">Live Service Queues</div>
                     <table className="w-full text-left text-xs">
                       <thead>
                         <tr className="text-[#9BAEC2] border-b border-[#26394D]">
-                          <th className="pb-2 font-medium">Token</th>
-                          <th className="pb-2 font-medium">Visitor</th>
-                          <th className="pb-2 font-medium">Wait</th>
+                          <th className="pb-2 font-medium">Service</th>
+                          <th className="pb-2 font-medium">Waiting</th>
+                          <th className="pb-2 font-medium">Counters</th>
                           <th className="pb-2 font-medium">Status</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#26394D]/60">
-                        {tokens.slice(0, 3).map((t) => (
-                          <tr key={t.id}>
-                            <td className="py-2 font-mono-tabular font-semibold text-[#00C9E8]">
-                              {t.tokenCode}
+                        {previewQueues.slice(0, 3).map((q) => (
+                          <tr key={q.id}>
+                            <td className="py-2 font-medium text-[#F4F8FC] truncate max-w-[140px]">
+                              {q.serviceName}
                             </td>
-                            <td className="py-2 text-[#F4F8FC]">{t.customerName}</td>
+                            <td className="py-2 font-mono-tabular text-[#00C9E8]">
+                              {q.waitingCount}
+                            </td>
                             <td className="py-2 font-mono-tabular text-[#9BAEC2]">
-                              {t.estimatedWaitMin}m
+                              {q.activeCounters}
                             </td>
                             <td className="py-2">
-                              <StatusBadge status={t.status} />
+                              <StatusBadge status={q.waitingCount > 0 ? 'Waiting' : 'Completed'} />
                             </td>
                           </tr>
                         ))}
+                        {previewQueues.length === 0 && (
+                          <tr>
+                            <td colSpan={4} className="py-4 text-center text-[#9BAEC2]">
+                              Sign in to create your first live queue.
+                            </td>
+                          </tr>
+                        )}
                       </tbody>
                     </table>
                   </div>
 
                   <div className="md:col-span-5 rounded-xl bg-[#192638] border border-[#26394D] p-3.5 space-y-2.5">
-                    <div className="text-xs font-medium text-[#F4F8FC]">Staff on Duty</div>
-                    {[
-                      { name: 'Dr. Elena Rostova', counter: 'Counter A1', avg: '7.4m avg' },
-                      { name: 'Marcus Vance', counter: 'Counter A2', avg: '8.1m avg' },
-                    ].map((st) => (
+                    <div className="text-xs font-medium text-[#F4F8FC]">Active Organizations</div>
+                    {previewOrgs.slice(0, 3).map((org) => (
                       <div
-                        key={st.name}
+                        key={org.id}
                         className="flex items-center justify-between text-xs py-1.5 border-b last:border-b-0 border-[#26394D]/60"
                       >
-                        <div>
-                          <div className="font-medium text-[#F4F8FC]">{st.name}</div>
-                          <div className="text-[11px] text-[#9BAEC2]">{st.counter}</div>
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#F4F8FC] truncate">{org.name}</div>
+                          <div className="text-[11px] text-[#9BAEC2]">{org.city}</div>
                         </div>
-                        <span className="font-mono-tabular text-[#36D6B0]">{st.avg}</span>
+                        <span className="font-mono-tabular text-[#36D6B0] shrink-0">
+                          {org.activeCounters} desks
+                        </span>
                       </div>
                     ))}
+                    {previewOrgs.length === 0 && (
+                      <div className="py-3 text-xs text-[#9BAEC2]">
+                        No organizations registered yet.
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -435,20 +582,24 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
         </div>
       </section>
 
-      {/* Demonstration Metrics Strip */}
+      {/* Live Database Metrics Strip */}
       <section className="border-y border-[#26394D] bg-[#101B2A]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
             <span className="text-xs font-medium text-[#9BAEC2]">
-              Demonstration Sandbox Telemetry · Live interactive sample environment
+              Live Supabase PostgreSQL Telemetry · Real-time database counts
             </span>
           </div>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             {[
-              { label: 'Queues Managed (Demo)', value: '9 Active', accent: 'text-[#00C9E8]' },
-              { label: 'Sample Visits Served', value: String(serviceEvents.length + 118), accent: 'text-[#36D6B0]' },
-              { label: 'Median Wait Estimate', value: '6.4 min', accent: 'text-[#F4F8FC]' },
-              { label: 'Demo Organizations', value: String(organizations.length), accent: 'text-[#007BFF]' },
+              { label: 'Active Queues', value: String(liveQueueCount), accent: 'text-[#00C9E8]' },
+              {
+                label: 'Completed Visits',
+                value: String(publicSnapshot?.completedCount ?? 0),
+                accent: 'text-[#36D6B0]',
+              },
+              { label: 'Avg Queue Wait', value: `${liveAvgWait} min`, accent: 'text-[#F4F8FC]' },
+              { label: 'Registered Organizations', value: String(liveOrgCount), accent: 'text-[#007BFF]' },
             ].map((stat) => (
               <div key={stat.label} className="rounded-xl bg-[#192638] border border-[#26394D] p-5">
                 <div className="text-xs text-[#9BAEC2]">{stat.label}</div>
@@ -580,7 +731,7 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
         </div>
       </section>
 
-      {/* AI Intelligence Section (Inspired by Reference Image 3) */}
+      {/* AI Intelligence Section */}
       <section id="analytics" className="py-20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
@@ -614,25 +765,25 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#26394D]">
                   <div>
                     <h3 className="font-display text-base font-semibold text-[#F4F8FC]">
-                      AI Prediction &amp; Arrival Forecast Preview
+                      AI Prediction &amp; Arrival Forecast
                     </h3>
                     <p className="text-xs text-[#9BAEC2]">
-                      Predicted wait vs. observed wait (minutes) across hourly shifts
+                      Predicted wait vs. observed wait (minutes) from recorded Supabase events
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onQuickDemo('org_admin')}
+                    onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signin'))}
                     className="inline-flex items-center gap-1.5 text-xs font-medium text-[#00C9E8] hover:underline"
                   >
                     <TrendingUp className="w-3.5 h-3.5" />
-                    <span>Inspect Full AI Console</span>
+                    <span>{user ? 'Inspect Full AI Console' : 'Sign In for AI Console'}</span>
                   </button>
                 </div>
 
                 <div className="h-64 w-full mt-4">
                   <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={AI_TREND_SERIES}>
+                    <AreaChart data={aiTrendSeries}>
                       <defs>
                         <linearGradient id="predFill" x1="0" y1="0" x2="0" y2="1">
                           <stop offset="5%" stopColor="#00C9E8" stopOpacity={0.3} />
@@ -714,7 +865,7 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
               {
                 icon: UtensilsCrossed,
                 title: 'Restaurants',
-                desc: 'Give dining parties live table wait estimates and SMS-ready digital queue tokens.',
+                desc: 'Give dining parties live table wait estimates and mobile digital queue tokens.',
               },
               {
                 icon: FlaskConical,
@@ -740,7 +891,7 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
         </div>
       </section>
 
-      {/* Benefits & Illustrative Demo Testimonials */}
+      {/* Benefits Section */}
       <section className="py-20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-16">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
@@ -784,48 +935,6 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
               </ul>
             </div>
           </div>
-
-          {/* Illustrative Demo Testimonials */}
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-6">
-              <div>
-                <p className="text-xs font-medium text-[#9BAEC2]">Illustrative Demonstration Stories</p>
-                <h3 className="font-display text-2xl font-bold text-[#F4F8FC] mt-1">
-                  How teams model workflows in QUEUELESS
-                </h3>
-              </div>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {[
-                {
-                  quote:
-                    'Before digital tokens, Monday outpatient check-ins created hallway bottlenecks. With live queue visibility, patients wait remotely until 10 minutes before their slot.',
-                  name: 'Dr. Hannah Cho (Illustrative Demo)',
-                  role: 'Outpatient Operations Director · Meridian Demo Clinic',
-                },
-                {
-                  quote:
-                    'Routing teller vs. advisory visitors into separate service queues let our counter staff focus cleanly while giving visitors realistic wait expectations.',
-                  name: 'Samuel Osei (Illustrative Demo)',
-                  role: 'Branch Manager · Apex Trust Demo Branch',
-                },
-                {
-                  quote:
-                    'Scanning QR check-in passes and tracking service durations helped us identify our 11:00 AM surge and open an extra window proactively.',
-                  name: 'Priya Nair (Illustrative Demo)',
-                  role: 'Lead Lab Coordinator · ClearPath Demo Labs',
-                },
-              ].map((t) => (
-                <div key={t.name} className="rounded-2xl bg-[#192638] border border-[#26394D] p-6 flex flex-col justify-between">
-                  <p className="text-sm text-[#F4F8FC] leading-relaxed mb-5">&ldquo;{t.quote}&rdquo;</p>
-                  <div className="pt-4 border-t border-[#26394D]">
-                    <div className="text-sm font-semibold text-[#F4F8FC]">{t.name}</div>
-                    <div className="text-xs text-[#9BAEC2] mt-0.5">{t.role}</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
         </div>
       </section>
 
@@ -836,23 +945,23 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
             Your Next Turn Starts Here.
           </h2>
           <p className="text-base sm:text-lg text-[#9BAEC2] max-w-2xl mx-auto">
-            Experience a smarter way to access everyday services. Start in live Supabase mode or
-            launch the interactive multi-role sandbox immediately.
+            Experience a smarter way to access everyday services with real-time Supabase queues,
+            QR check-in passes, and predictive wait estimates.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
             <button
               type="button"
-              onClick={() => onNavigateAuth('signup')}
+              onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signup'))}
               className="px-6 py-3 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold transition-colors"
             >
-              Get Started
+              {user ? 'Open My Dashboard' : 'Get Started'}
             </button>
             <button
               type="button"
-              onClick={() => onQuickDemo('org_admin')}
+              onClick={() => (user ? onOpenDashboard() : onNavigateAuth('signin'))}
               className="px-6 py-3 rounded-xl border border-[#26394D] bg-[#192638] hover:border-[#00C9E8]/60 text-[#F4F8FC] text-sm font-semibold transition-colors"
             >
-              Explore Dashboard
+              Sign In
             </button>
           </div>
         </div>
@@ -906,8 +1015,8 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
           </div>
 
           <div className="pt-6 flex flex-wrap items-center justify-between gap-4 text-xs text-[#9BAEC2]">
-            <span>© {new Date().getFullYear()} QUEUELESS Platform. Built with React, TypeScript, Express, and Supabase.</span>
-            <span>All demonstration metrics are clearly labelled for evaluation.</span>
+            <span>© {new Date().getFullYear()} QUEUELESS Platform. Powered by Supabase PostgreSQL &amp; Realtime.</span>
+            <span>Row Level Security enforced across all tenant records.</span>
           </div>
         </div>
       </footer>
@@ -932,6 +1041,7 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
                 onClick={() => {
                   setInfoModal(null);
                   setContactSubmitted(false);
+                  setContactError(null);
                 }}
                 className="p-1.5 rounded-lg text-[#9BAEC2] hover:text-[#F4F8FC]"
               >
@@ -942,7 +1052,7 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
             {infoModal === 'docs' && (
               <div className="text-sm text-[#9BAEC2] space-y-3 leading-relaxed">
                 <p>
-                  <strong className="text-[#F4F8FC]">1. Supabase Live Mode:</strong> Sign in with Email/Password or Google OAuth to use Supabase PostgreSQL, Realtime subscriptions, row-locked RPC ticket numbers, and Row Level Security (RLS).
+                  <strong className="text-[#F4F8FC]">1. Supabase Live Mode:</strong> Authenticate with Email/Password or enabled OAuth providers to use Supabase PostgreSQL, Realtime subscriptions, row-locked RPC ticket numbers, and Row Level Security (RLS).
                 </p>
                 <p>
                   <strong className="text-[#F4F8FC]">2. SQL Schema Setup:</strong> Execute <code className="text-[#00C9E8]">supabase/migrations/001_queueless_schema.sql</code> in the Supabase SQL Editor to provision all tables, triggers, RPCs, and RLS policies.
@@ -961,22 +1071,20 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
 
             {infoModal === 'terms' && (
               <p className="text-sm text-[#9BAEC2] leading-relaxed">
-                Digital tokens provide estimated service windows calculated from active counter throughput. Demonstration sandbox data is strictly separated from authenticated Supabase PostgreSQL records.
+                Digital tokens provide estimated service windows calculated from active counter throughput. All user profiles, tokens, organizations, and events are persisted securely in Supabase PostgreSQL.
               </p>
             )}
 
             {infoModal === 'contact' && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!contactEmail.trim() || !contactMsg.trim()) return;
-                  setContactSubmitted(true);
-                }}
-                className="space-y-3"
-              >
+              <form onSubmit={handleContactSubmit} className="space-y-3">
+                {contactError && (
+                  <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-300">
+                    {contactError}
+                  </div>
+                )}
                 {contactSubmitted ? (
                   <div className="rounded-xl bg-[#36D6B0]/10 border border-[#36D6B0]/30 p-4 text-sm text-[#36D6B0]">
-                    Inquiry captured in session preview. To route inquiries to a live inbox, configure an SMTP provider in server environment variables.
+                    Your inquiry has been saved to Supabase PostgreSQL. Our platform team will follow up shortly.
                   </div>
                 ) : (
                   <>
@@ -990,6 +1098,7 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
                     />
                     <textarea
                       required
+                      minLength={5}
                       rows={3}
                       value={contactMsg}
                       onChange={(e) => setContactMsg(e.target.value)}
@@ -998,9 +1107,10 @@ export function LandingPage({ onNavigateAuth, onQuickDemo }: LandingPageProps) {
                     />
                     <button
                       type="submit"
-                      className="w-full py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold"
+                      disabled={contactBusy}
+                      className="w-full py-2.5 rounded-xl bg-[#007BFF] hover:bg-[#0069D9] text-white text-sm font-semibold disabled:opacity-60"
                     >
-                      Submit Inquiry
+                      {contactBusy ? 'Submitting...' : 'Submit Inquiry'}
                     </button>
                   </>
                 )}

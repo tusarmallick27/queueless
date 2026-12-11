@@ -1,11 +1,21 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
+export interface SupabaseConfigStatus {
+  configured: boolean;
+  url: string;
+  appUrl: string;
+  googleEnabled: boolean;
+  emailAuthEnabled: boolean;
+}
+
 let clientPromise: Promise<SupabaseClient | null> | null = null;
 let cachedClient: SupabaseClient | null = null;
-let configStatus: { configured: boolean; url: string; appUrl: string } = {
+let configStatus: SupabaseConfigStatus = {
   configured: false,
   url: '',
   appUrl: '',
+  googleEnabled: false,
+  emailAuthEnabled: true,
 };
 
 export function isLocalhostOrigin(urlOrOrigin: string): boolean {
@@ -16,7 +26,7 @@ export function getSupabaseSync(): SupabaseClient | null {
   return cachedClient;
 }
 
-export function getSupabaseConfigStatus(): { configured: boolean; url: string; appUrl: string } {
+export function getSupabaseConfigStatus(): SupabaseConfigStatus {
   return configStatus;
 }
 
@@ -51,6 +61,8 @@ export async function getSupabaseClient(): Promise<SupabaseClient | null> {
     let url = (metaEnv?.VITE_SUPABASE_URL || '').trim();
     let publishableKey = (metaEnv?.VITE_SUPABASE_PUBLISHABLE_KEY || '').trim();
     let appUrl = (metaEnv?.VITE_APP_URL || '').trim().replace(/\/+$/, '');
+    let googleEnabled = false;
+    let emailAuthEnabled = true;
 
     try {
       const res = await fetch('/api/config/supabase');
@@ -65,17 +77,19 @@ export async function getSupabaseClient(): Promise<SupabaseClient | null> {
         if (data.appUrl) {
           appUrl = String(data.appUrl).trim().replace(/\/+$/, '');
         }
+        googleEnabled = Boolean(data.googleEnabled);
+        emailAuthEnabled = data.emailAuthEnabled !== false;
       }
     } catch {
       // Fallback when config endpoint is unreachable
     }
 
     if (!url || !publishableKey) {
-      configStatus = { configured: false, url: '', appUrl };
+      configStatus = { configured: false, url: '', appUrl, googleEnabled: false, emailAuthEnabled: true };
       return null;
     }
 
-    configStatus = { configured: true, url, appUrl };
+    configStatus = { configured: true, url, appUrl, googleEnabled, emailAuthEnabled };
     cachedClient = createClient(url, publishableKey, {
       auth: {
         persistSession: true,
